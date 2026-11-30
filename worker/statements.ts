@@ -4,7 +4,7 @@ import PostalMime from "postal-mime";
 import { api } from "../convex/_generated/api";
 import type { Id } from "../convex/_generated/dataModel";
 import type { DashboardSession } from "../shared/types";
-import { isStatementCompany, statementContext, statementWorkspaces, normalizeStatementActor, parseStatementCsv, statementSortKeys, statementCurrencyScale, validateStatementInput,
+import { isStatementCompany, statementContext, statementWorkspaces, normalizeStatementActor, parseStatementCardLabels, parseStatementCsv, statementSortKeys, statementCurrencyScale, validateStatementInput,
   type StatementActor, type StatementCompanyId, type StatementCsvMapping, type StatementTransactionInput } from "../shared/statements";
 import { readBoundedResponseJson } from "../shared/boundedHttp";
 import { boundedBytes, secureHeaderMatches } from "./documentIntake";
@@ -113,8 +113,10 @@ export async function handleStatementApi(request: Request, env: StatementEnv, se
       const sort = url.searchParams.get("sort") ?? "date", order = url.searchParams.get("order") ?? "desc", offset = Number(url.searchParams.get("offset") ?? 0);
       if (!statementSortKeys.includes(sort as typeof statementSortKeys[number]) || !["asc", "desc"].includes(order) || !Number.isSafeInteger(offset) || offset < 0) throw new Error("Invalid table sort or page");
       const selectedCompany = url.searchParams.get("companyId") || "all";
+      const cardLabels = url.searchParams.get("cardLabels");
       const query = { ...credentials, exporting:route.endsWith("/export"), companyId: selectedCompany, search: url.searchParams.get("search") || undefined,
         status: url.searchParams.get("status") || undefined, currency: url.searchParams.get("currency") || undefined, direction: url.searchParams.get("direction") || undefined, source: url.searchParams.get("source") || undefined,
+        cardLabels: cardLabels === null ? undefined : parseStatementCardLabels(cardLabels),
         from: url.searchParams.get("from") || undefined, to: url.searchParams.get("to") || undefined, sort, order, offset, limit: Number(url.searchParams.get("limit") || 50), ...Object.fromEntries(["financialAccountId", "card", "pdf", "address", "visibility", "amountFrom", "amountTo"].map(key => [key, url.searchParams.get(key) || undefined])), trashed: url.searchParams.get("trash") === "1" };
       type Page=FunctionReturnType<typeof api.statements.listTransactions>;
       const limit=query.exporting?20000:([10,25,50,100].includes(query.limit)?query.limit:50), sums=new Map<string,{inMinor:bigint;outMinor:bigint}>();let cursor:string|undefined,total=0,selected:Page["transactions"]=[];

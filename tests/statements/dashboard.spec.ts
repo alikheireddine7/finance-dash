@@ -8,6 +8,53 @@ test.beforeEach(async ({ page }) => {
       : route.abort();
   });
 });
+
+test("company queues remember their search and page, and copy the filtered invoice request list", async ({ page, context }) => {
+  await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+  await page.goto("/statements?company=amg-holding&rows=10");
+  const queues = page.getByRole("group", { name: "Transaction direction" });
+  const search = page.getByRole("textbox", { name: "Search transactions" });
+
+  await queues.getByRole("button", { name: "Outgoing" }).click();
+  await search.fill("Synthetic");
+  await expect(page.getByText("1–10 of 20", { exact: true })).toBeVisible();
+  await page.getByRole("button", { name: "Next", exact: true }).click();
+  await expect(page.getByText("11–20 of 20", { exact: true })).toBeVisible();
+
+  await queues.getByRole("button", { name: "Incoming" }).click();
+  await expect(search).toHaveValue("");
+  await search.fill("Synthetic hosting 4");
+  await expect(page.getByText("1–1 of 1", { exact: true })).toBeVisible();
+  await queues.getByRole("button", { name: "Outgoing" }).click();
+  await expect(search).toHaveValue("Synthetic");
+  await expect(page.getByText("11–20 of 20", { exact: true })).toBeVisible();
+  await queues.getByRole("button", { name: "Incoming" }).click();
+  await expect(search).toHaveValue("Synthetic hosting 4");
+  await search.clear();
+
+  await page.getByRole("button", { name: "Cards: all" }).click();
+  const cards = page.getByRole("dialog", { name: "Filter cards" });
+  await cards.getByRole("button", { name: "Clear", exact: true }).click();
+  await cards.getByRole("searchbox", { name: "Search cards" }).fill("5196");
+  await cards.getByRole("checkbox", { name: "Card •5196" }).check();
+  await cards.getByRole("button", { name: "Apply", exact: true }).click();
+  await expect(page.getByText("1–6 of 6", { exact: true })).toBeVisible();
+  await page.getByRole("button", { name: "Copy all", exact: true }).click();
+  await expect(page.getByText("Copied 6 transactions.", { exact: true })).toBeVisible();
+  const copied = await page.evaluate(() => navigator.clipboard.readText());
+  const [greeting, blank, ...lines] = copied.split("\n");
+  expect(greeting).toBe("Hello could you please send me these invoices?");
+  expect(blank).toBe("");
+  expect(lines).toHaveLength(6);
+  expect(lines.every(line => line.endsWith(" EUR | Card •5196"))).toBeTruthy();
+
+  const table = page.getByRole("table");
+  await table.locator("tbody tr").first().getByRole("checkbox").check();
+  await page.getByRole("button", { name: "Copy list", exact: true }).click();
+  await expect(page.getByText("Copied 1 transaction.", { exact: true })).toBeVisible();
+  expect((await page.evaluate(() => navigator.clipboard.readText())).split("\n").slice(2)).toHaveLength(1);
+});
+
 test("Exact stays in company transactions and switches its source division with the workspace", async ({page}) => {
   const divisions:string[]=[];
   await page.route("**/api/statements/exact/**", async route=>{

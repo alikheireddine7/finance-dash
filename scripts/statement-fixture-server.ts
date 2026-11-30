@@ -91,6 +91,7 @@ for (const company of statementCompanies) {
         ...(company.id === "lovemedo"
           ? { financialAccountId: statementAccounts[i % 3].id }
           : {}),
+        ...(company.id === "amg-holding" && i % 2 === 0 ? { cardLastFour: "5196" } : {}),
         date: `2026-10-${String(i + 1).padStart(2, "0")}`,
         description: `Synthetic hosting ${batch * 15 + i + 1}`,
         counterparty: i % 4 ? "Synthetic Hosting" : "Unresolved Merchant",

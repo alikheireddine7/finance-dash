@@ -66,6 +66,35 @@ async function fixture() {
   });
   return { t, ids };
 }
+
+test("named card filters respect the saved company, account and source mapping", async () => {
+  const { t } = await fixture();
+  await t.mutation(api.statements.saveCard, {
+    ...auth, companyId: "lovemedo", financialAccountId: "revolut-lmd", lastFour: "0012",
+    source: "revolut-lmd", label: "Travel card", active: true,
+  });
+  const [travel, wrongSource, wrongAccount] = await t.mutation(api.statements.createTransactions, {
+    ...auth, requestId: crypto.randomUUID(),
+    rows: [
+      { ...entry("revolut-lmd"), cardLastFour: "0012" },
+      { ...entry("revolut-lmd"), source: "Other provider", cardLastFour: "0012" },
+      { ...entry("amex-lmd"), cardLastFour: "0012" },
+    ],
+  });
+
+  const list = (cardLabels: string[]) => t.query(api.statements.listTransactions, {
+    ...auth, companyId: "revolut-lmd", cardLabels, limit: 10,
+  });
+  const named = await list(["travel card"]);
+  assert.deepEqual(named.transactions.map(row => row._id), [travel]);
+  assert.deepEqual(named.totals, [{ currency: "EUR", inMinor: "0", outMinor: "10000" }]);
+  const blanks = await list([""]);
+  assert.equal(blanks.total, 2);
+  assert.ok(blanks.transactions.some(row => row._id === wrongSource));
+  assert.ok(!blanks.transactions.some(row => row._id === wrongAccount));
+  assert.equal((await list([])).total, 0);
+});
+
 function begin(
   ids: ReturnType<typeof fixture> extends Promise<infer T>
     ? T extends { ids: infer I }

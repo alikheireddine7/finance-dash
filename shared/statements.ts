@@ -44,6 +44,33 @@ export interface StatementTransaction extends StatementRow, StatementWorkflow {
   merchantResearch?: string; generatedInvoiceId?: string; generatedInvoiceNumber?: string; generatedInvoiceState?: "draft" | "ready"; counterpartyAddressMissing?: boolean; counterpartyKind?: "ours" | "supplier" | "customer";
 }
 export interface StatementCard { _id: string; companyId: StatementCompanyId; financialAccountId?: string; lastFour: string; label: string; source?: string; account?: string; active: boolean }
+
+export function statementCardLabel(row: Pick<StatementRow, "companyId" | "financialAccountId" | "cardLastFour" | "source" | "account">, cards: readonly StatementCard[]): string {
+  if (!row.cardLastFour || row.cardLastFour === "1003") return "";
+
+  let resolved = "";
+  for (const card of cards) {
+    if (!card.active || card.companyId !== row.companyId || card.lastFour !== row.cardLastFour) continue;
+    if (card.financialAccountId && card.financialAccountId !== row.financialAccountId) continue;
+    if (card.source && card.source.toLowerCase() !== row.source.toLowerCase()) continue;
+    if (card.account && card.account.toLowerCase() !== row.account?.toLowerCase()) continue;
+
+    const label = card.label.trim();
+    if (!label) continue;
+    if (resolved && label.toLowerCase() !== resolved.toLowerCase()) return "";
+    resolved = label;
+  }
+  return resolved;
+}
+
+export function parseStatementCardLabels(value: string): string[] {
+  const labels: unknown = JSON.parse(value);
+  if (!Array.isArray(labels) || labels.length > 201 || labels.some(label => typeof label !== "string" || label.length > 200)) {
+    throw new Error("Invalid card selection");
+  }
+  return labels;
+}
+
 export interface StatementEvidence { field: string; value: string; quote: string; page?: number }
 export interface StatementDocument {
   _id: string; companyId?: StatementCompanyId; financialAccountId?: string; downloadedAt?: string; cancelledAt?: string; fileName: string; contentType: string; size: number; origin: "file" | "email";

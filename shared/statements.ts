@@ -18,13 +18,14 @@ export const statementPermissions = ["view", "entry", "import", "edit", "generat
 export type StatementPermission = typeof statementPermissions[number];
 export interface StatementWorkflow {
   reviewState?: "pending" | "reviewed" | "unresolved";
-  documentState?: "missing" | "requested" | "processing" | "available" | "failed" | "stale" | "cancelled";
+  documentState?: "missing" | "requested" | "processing" | "partial" | "available" | "failed" | "stale" | "cancelled";
   completedAt?: string; completedBy?: string; completionReason?: string; reopenedAt?: string;
   doneAt?: string; doneBy?: string; forgottenAt?: string; forgottenReason?: string; hiddenAt?: string;
   financialRevision?: number;
 }
 export type StatementActor = "Ali" | "Ali M" | "Alaa";
 export type StatementStatus = "pending" | "reconciled" | "completed";
+export type StatementCompletion = { transactionId: string; revision: number; canUndo: boolean };
 export type StatementOrigin = "manual" | "file" | "email" | "api";
 export const statementSortKeys = ["date", "companyId", "description", "counterparty", "reference", "source", "account", "cardLastFour", "amountMinor", "currency", "direction", "origin", "status", "generatedInvoiceNumber"] as const;
 export type StatementSortKey = typeof statementSortKeys[number];

@@ -61,6 +61,7 @@ import type * as rompslompSync from "../rompslompSync.js";
 import type * as statementAccess from "../statementAccess.js";
 import type * as statementAutomation from "../statementAutomation.js";
 import type * as statementCapture from "../statementCapture.js";
+import type * as statementCompletion from "../statementCompletion.js";
 import type * as statementDesigns from "../statementDesigns.js";
 import type * as statementIntelligence from "../statementIntelligence.js";
 import type * as statementIntelligenceSchema from "../statementIntelligenceSchema.js";
@@ -141,6 +142,7 @@ declare const fullApi: ApiFromModules<{
   statementAccess: typeof statementAccess;
   statementAutomation: typeof statementAutomation;
   statementCapture: typeof statementCapture;
+  statementCompletion: typeof statementCompletion;
   statementDesigns: typeof statementDesigns;
   statementIntelligence: typeof statementIntelligence;
   statementIntelligenceSchema: typeof statementIntelligenceSchema;

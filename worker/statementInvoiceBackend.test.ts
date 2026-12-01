@@ -79,7 +79,7 @@ test("automatic numbers are unique, skip existing numbers, preserve retries, and
   await t.run(async ctx => { await ctx.db.patch(other, { companyId: "amg-holding", date: "2026-09-25" }); });
   await assert.rejects(t.mutation(api.statementInvoices.begin, { ...create, requestId: crypto.randomUUID(), ids: [...input.ids, other] }), /already belongs/);
 });
-test("invoice status and PDF projection follow draft/final/discard lifecycle without changing the ledger", async () => {
+test("invoice projection marks final evidence completed and reopens it without changing the financial revision", async () => {
   const { t, input, storageId } = await setup();
   const before = await t.run(ctx => ctx.db.get(input.ids[0]));
   const id = await t.mutation(api.statementInvoices.begin, input);
@@ -93,9 +93,11 @@ test("invoice status and PDF projection follow draft/final/discard lifecycle wit
   await t.mutation(api.statementInvoices.save, { ...auth, id, revision: saved.revision, draftJson: JSON.stringify({ ...saved.draft, notes: "Reviewed supporting record" }) });
   results = await t.query(api.statements.listTransactions, { ...auth, status: "ai_generated" });
   assert.equal(results.transactions[0].generatedInvoiceNumber, saved.number);
-  await t.mutation(api.statementInvoices.finalize, { ...auth, id, revision: 3, storageId, confirmed: true });
+  const [completion] = await t.mutation(api.statementInvoices.finalize, { ...auth, id, revision: 3, storageId, confirmed: true });
   results = await t.query(api.statements.listTransactions, { ...auth, status: "ai_generated" });
   assert.equal(results.transactions[0].generatedInvoiceState, "ready");
+  assert.equal(results.transactions[0].status, "completed");
+  assert.equal(results.transactions[0].completionReason, "generated_document");
   const newer = await t.mutation(api.statementInvoices.begin, { ...input, requestId: crypto.randomUUID(), regenerate: true });
   await t.mutation(api.statementInvoices.claim, { ...auth, id: newer, token: "two" });
   await t.mutation(api.statementInvoices.generated, { ...auth, id: newer, token: "two", resultJson: JSON.stringify({ lines: [{ transactionId: input.ids[0], description: "Service again" }] }) });
@@ -104,7 +106,11 @@ test("invoice status and PDF projection follow draft/final/discard lifecycle wit
   await t.run(async ctx => { await ctx.db.patch(input.ids[0], { generatedInvoiceId: undefined, generatedInvoiceNumber: undefined, generatedInvoiceState: undefined }); });
   await t.mutation(internal.statementInvoices.backfillTransactionInvoices, { paginationOpts: { cursor: null, numItems: 20 } });
   const after = await t.run(ctx => ctx.db.get(input.ids[0]));
-  assert.equal(after?.generatedInvoiceId, id); assert.equal(after?.revision, before!.revision); assert.equal(after?.amountMinor, before!.amountMinor);
+  assert.equal(after?.generatedInvoiceId, id); assert.equal(after?.revision, completion.revision); assert.equal(after?.financialRevision, before!.revision); assert.equal(after?.amountMinor, before!.amountMinor);
+  const [undo] = await t.mutation(api.statements.transactionActions, { ...auth, ids: input.ids, action: "reopen", expectedRevision: completion.revision });
+  assert.equal(undo.outcome, "success");
+  assert.equal((await t.query(api.statements.listTransactions, { ...auth, status: "pending" })).transactions.find(row => row._id === input.ids[0])?.generatedInvoiceId, id);
+  assert.equal(await t.mutation(api.statementInvoices.begin, { ...input, requestId: crypto.randomUUID() }), id);
   assert.equal(JSON.parse(await t.query(api.statementInvoices.get, { ...auth, id })).storageId, storageId);
 });
 test("expense records reuse supplier-specific designs across buyers without copying supplier templates", async () => {

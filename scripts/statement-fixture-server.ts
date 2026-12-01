@@ -5,6 +5,7 @@ import { convexToJson, jsonToConvex, ConvexError } from "convex/values";
 import { makeFunctionReference } from "convex/server";
 import { createServer } from "vite";
 import { chromium } from "@playwright/test";
+import { PDFDocument } from "pdf-lib";
 import schema from "../convex/schema";
 import { api, internal } from "../convex/_generated/api";
 import type { Id } from "../convex/_generated/dataModel";
@@ -182,6 +183,33 @@ await t.run(async (ctx) => {
 });
 const nativeFetch = globalThis.fetch;
 const storageObjects = new Map<string, Blob>();
+if (demoProfile) {
+  const supplier = "Northline Advisory";
+  await t.mutation(api.statements.createTransactions, {
+    ...auth, requestId: "document-completion-demo", rows: [
+      { description: "AI completion demo", amount: "48.20" },
+      { description: "Inbox demo full match", amount: "62.40" },
+      { description: "Inbox demo split payment", amount: "100.00" },
+    ].map(row => ({ ...row, companyId: "amg-holding" as const, counterparty: supplier, date: "2026-12-01", currency: "EUR", direction: "out" as const, source: "Demo entry" })),
+  });
+  for (const [name, amount] of [["inbox-full-demo", "62.40"], ["inbox-partial-demo", "35.00"], ["inbox-balance-demo", "65.00"]]) {
+    const pdf = await PDFDocument.create();
+    const page = pdf.addPage();
+    page.drawText(`${supplier} - synthetic invoice`, { x: 64, y: 710 });
+    page.drawText(`Total EUR ${amount}`, { x: 64, y: 670 });
+    const blob = new Blob([new Uint8Array(await pdf.save())], { type: "application/pdf" });
+    await t.run(async ctx => {
+      const storageId = await ctx.storage.store(blob), url = await ctx.storage.getUrl(storageId);
+      storageObjects.set(url!, blob);
+      await ctx.db.insert("statementDocuments", {
+        storageId, companyId: "amg-holding", fileName: `${name}.pdf`, size: blob.size, contentHash: name, contentType: blob.type,
+        origin: "email", sender: "billing@example.test", subject: `Synthetic receipt EUR ${amount}`, documentType: "invoice",
+        status: "needs_review", quarantined: false, attempts: 0, evidence: [], reviewReasons: [], transactionIds: [],
+        extracted: JSON.stringify({ amount, currency: "EUR", counterparty: supplier }), createdAt: "2026-12-01T08:00:00Z", updatedAt: "2026-12-01T08:00:00Z",
+      });
+    });
+  }
+}
 globalThis.fetch = async (input, init) => {
   const url = new URL(
     typeof input === "string"

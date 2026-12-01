@@ -193,6 +193,30 @@ test("upload-only access and an existing partial allocation cannot complete a tr
   assert.deepEqual(row.documentIds, [first.id, second.id]);
 });
 
+test("Inbox completion respects document currency and the actor's completion grant", async () => {
+  const { t, ids: [id] } = await fixture();
+  const docsOnly = { ...auth, actor: "Alaa" as const };
+  await t.run(async ctx => {
+    const member = await ctx.db.query("statementMembers").withIndex("by_actor", q => q.eq("actor", docsOnly.actor)).unique();
+    await ctx.db.patch(member!._id, { permissions: ["view", "documents"] });
+  });
+  const doc = (currency: string) => t.run(async ctx => {
+    const file = new Blob(["%PDF-Inbox"], { type: "application/pdf" }), storageId = await ctx.storage.store(file);
+    return ctx.db.insert("statementDocuments", {
+      storageId, contentHash: currency, companyId: "lovemedo", financialAccountId: "revolut-lmd",
+      fileName: "inbox.pdf", contentType: file.type, size: file.size, origin: "email", status: "ready", documentType: "invoice",
+      evidence: [], reviewReasons: [], attempts: 0, quarantined: false, transactionIds: [], extracted: JSON.stringify({ amount: "100.00", currency }),
+      createdAt: "2026-10-01", updatedAt: "2026-10-01",
+    });
+  });
+  await assert.rejects(t.mutation(api.statements.linkDocument, { ...auth, transactionId: id, id: await doc("USD") }), /currencies must match/);
+  const documentId = await doc("EUR");
+  assert.equal(await t.mutation(api.statements.linkDocument, { ...docsOnly, transactionId: id, id: documentId }), null);
+  const row = await t.run(ctx => ctx.db.get(id));
+  assert.equal(row?.status, "pending");
+  assert.deepEqual(row?.documentIds, [documentId]);
+});
+
 function begin(
   ids: ReturnType<typeof fixture> extends Promise<infer T>
     ? T extends { ids: infer I }

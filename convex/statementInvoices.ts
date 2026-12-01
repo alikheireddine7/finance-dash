@@ -4,7 +4,8 @@ import { ConvexError, v } from "convex/values";
 import { mutation, query, internalMutation, type QueryCtx, type MutationCtx } from "./_generated/server";
 import type { Id, Doc } from "./_generated/dataModel";
 import { statementCompany } from "./statementSchema";
-import { normalizeStatementActor, statementAmountDecimal } from "../shared/statements";
+import { normalizeStatementActor, statementAmountDecimal, statementAmountMinor } from "../shared/statements";
+import { completeLinkedStatement, statementCompletion } from "./statementCompletion";
 import { formatInvoiceContactAddress, matchingInvoiceAddress, invoiceLayout, invoiceSelectionLimit, invoiceText, validateInvoiceDraft, validateInvoiceAi, type InvoiceDraft, invoiceCompanyKey, validateInvoicePair, plainInvoiceParties, invoiceTotals, validateInvoiceGenerationOptions } from "../shared/statementInvoices";
 import { paginationOptsValidator } from "convex/server";
 import { defaultInvoiceDesign, expenseInvoiceDesign, allocateExpenseInvoiceDesign, validateInvoiceDesign, invoiceIssuerKey, type InvoiceDesign } from "../shared/statementInvoiceDesign";
@@ -272,24 +273,49 @@ export const claimRender = mutation({ args: { ...auth, id: v.id("statementInvoic
   if (row.state !== "draft" || row.leaseUntil > Date.now()) return false;
   await ctx.db.patch(row._id,{leaseToken:a.token,leaseUntil:Date.now()+300000}); return true;
 } });
-export const finalize = mutation({ args: { ...auth, id: v.id("statementInvoices"), revision: v.number(), storageId: v.id("_storage"), confirmed: v.boolean(), renderToken: v.optional(v.string()) }, returns: v.null(), handler: async (ctx, a) => {
-  const row = await invoice(ctx, a); requirePermission(await access(ctx, a), "generate"); if (row.state === "ready") return null; if (row.leaseToken && row.leaseToken !== a.renderToken) throw new ConvexError("Another request is rendering this document"); if (row.state !== "draft" || row.revision !== a.revision) throw new ConvexError("Check the latest draft before saving the final invoice");
+export const finalize = mutation({ args: { ...auth, id: v.id("statementInvoices"), revision: v.number(), storageId: v.id("_storage"), confirmed: v.boolean(), renderToken: v.optional(v.string()), complete: v.optional(v.boolean()) }, returns: v.array(statementCompletion), handler: async (ctx, a) => {
+  const row = await invoice(ctx, a), member = await access(ctx, a);
+  requirePermission(member, "generate");
+  if (row.state === "ready") return [];
+  if (row.leaseToken && row.leaseToken !== a.renderToken) throw new ConvexError("Another request is rendering this document");
+  if (row.state !== "draft" || row.revision !== a.revision) throw new ConvexError("Check the latest draft before saving the final invoice");
   const file = await ctx.db.system.get(a.storageId); if (!file || file.size > 15 * 1024 * 1024) throw new ConvexError("The invoice PDF could not be saved");
   for (const source of JSON.parse(row.sourceJson) as Array<{ transactionId: Id<"statementTransactions">; revision: number }>) { const current = await ctx.db.get(source.transactionId); if (!current || current.deletedAt || current.companyId !== row.companyId || (current.financialRevision ?? current.revision) !== source.revision) throw new ConvexError("A selected transaction changed. Create a new draft from the updated transactions"); }
   const draft = validateInvoiceDraft(JSON.parse(row.draftJson));
+  const totals = invoiceTotals(draft);
+  const amountsByTransaction = new Map(draft.lines.map((line, index) => [line.transactionId, BigInt(statementAmountMinor(totals.lines[index].total, draft.currency))]));
   const sources = JSON.parse(row.sourceJson) as Array<{ transactionId: Id<"statementTransactions"> }>;
   const stamp = new Date().toISOString();
-  const docId = await ctx.db.insert("statementDocuments", { companyId: row.companyId, financialAccountId: row.financialAccountId, fileName: `${row.number}.pdf`, contentType: "application/pdf", size: file.size, storageId: a.storageId, contentHash: `generated:${row._id}`, origin: "file", status: "ready", documentType: row.documentType === "sales_invoice" ? "invoice" : "supporting", evidence: [], reviewReasons: [], attempts: 0, quarantined: false, transactionIds: sources.map(s => s.transactionId), createdAt: stamp, updatedAt: stamp, generatedInvoiceId: row._id, extracted: JSON.stringify({ amount: invoiceTotals(draft).total, currency: draft.currency }) });
+  const docId = await ctx.db.insert("statementDocuments", { companyId: row.companyId, financialAccountId: row.financialAccountId, fileName: `${row.number}.pdf`, contentType: "application/pdf", size: file.size, storageId: a.storageId, contentHash: `generated:${row._id}`, origin: "file", status: "ready", documentType: row.documentType === "sales_invoice" ? "invoice" : "supporting", evidence: [], reviewReasons: [], attempts: 0, quarantined: false, transactionIds: sources.map(s => s.transactionId), createdAt: stamp, updatedAt: stamp, generatedInvoiceId: row._id, extracted: JSON.stringify({ amount: totals.total, currency: draft.currency }) });
   for (const source of sources) { const txn = (await ctx.db.get(source.transactionId))!;
     const links = await ctx.db.query("statementLinks").withIndex("by_transactionId", q => q.eq("transactionId", txn._id)).take(201);
-    for (const link of links) { const old = await ctx.db.get(link.documentId); if (old?.generatedInvoiceId) await ctx.db.delete(link._id); }
-    const nonGenerated = await Promise.all(links.map(async l => ({ l, doc: await ctx.db.get(l.documentId) })));
-    const allocated = nonGenerated.filter(x => !x.doc?.generatedInvoiceId).reduce((sum, x) => sum + BigInt(x.l.amountMinor), 0n);
-    if (allocated === 0n) await ctx.db.insert("statementLinks", { transactionId: txn._id, documentId: docId, amountMinor: txn.amountMinor, currency: txn.currency, note: "Internal supporting document; no supplier invoice or payment assertion", createdBy: a.actor, createdAt: stamp });
-    await ctx.db.patch(txn._id, { documentIds: [...new Set([...txn.documentIds, docId])], documentState: "available" });
+    let allocated = 0n;
+    for (const link of links) {
+      const original = await ctx.db.get(link.documentId);
+      if (original?.generatedInvoiceId) await ctx.db.delete(link._id);
+      else allocated += BigInt(link.amountMinor);
+    }
+    const remaining = BigInt(txn.amountMinor) - allocated;
+    const documented = draft.currency === txn.currency ? amountsByTransaction.get(txn._id) ?? 0n : 0n;
+    const amount = documented < remaining ? documented : remaining;
+    if (amount > 0n) await ctx.db.insert("statementLinks", { transactionId: txn._id, documentId: docId, amountMinor: amount.toString(), currency: txn.currency, note: "Generated document allocated to the recorded transaction", createdBy: member.actor, createdAt: stamp });
+    await ctx.db.patch(txn._id, {
+      documentIds: [...new Set([...txn.documentIds, docId])],
+      documentState: remaining === amount && remaining >= 0n ? "available" : "partial",
+      financialRevision: txn.financialRevision ?? txn.revision,
+    });
   }
   if (row.predecessorId) await ctx.db.patch(row.predecessorId, { state: "superseded", supersededBy: row._id, updatedAt: Date.now() });
-  await ctx.db.patch(row._id, { state: "ready", leaseToken: undefined, leaseUntil: 0, storageId: a.storageId, revision: row.revision + 1, updatedAt: Date.now() }); await indexInvoice(ctx, row._id); for(const source of sources)await applyStatementRules(ctx,source.transactionId); await audit(ctx, a.actor, row._id, "invoice_finalized"); return null;
+  await ctx.db.patch(row._id, { state: "ready", leaseToken: undefined, leaseUntil: 0, storageId: a.storageId, revision: row.revision + 1, updatedAt: Date.now() });
+  await indexInvoice(ctx, row._id);
+  const completions = [];
+  for (const source of sources) {
+    const completion = a.complete === false ? undefined : await completeLinkedStatement(ctx, source.transactionId, member, docId);
+    if (completion) completions.push(completion);
+    else await applyStatementRules(ctx, source.transactionId);
+  }
+  await audit(ctx, member.actor, row._id, "invoice_finalized");
+  return completions;
 } });
 export const discard = mutation({ args: { ...auth, id: v.id("statementInvoices") }, returns: v.null(), handler: async (ctx, a) => {
   const row = await invoice(ctx, a); requirePermission(await access(ctx, a), "generate"); if (!["draft", "failed"].includes(row.state)) throw new ConvexError("Only unfinished drafts can be discarded");

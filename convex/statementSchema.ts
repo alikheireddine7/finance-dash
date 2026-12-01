@@ -12,7 +12,7 @@ export const statementRow = v.object(statementRowFields);
 export const generatedInvoiceFields = { generatedInvoiceId: v.optional(v.id("statementInvoices")), generatedInvoiceNumber: v.optional(v.string()), generatedInvoiceState: v.optional(v.union(v.literal("draft"), v.literal("ready"))) };
 export const workflowFields = {
   reviewState: v.optional(v.union(v.literal("pending"), v.literal("reviewed"), v.literal("unresolved"))),
-  documentState: v.optional(v.union(v.literal("missing"), v.literal("requested"), v.literal("processing"), v.literal("available"), v.literal("failed"), v.literal("stale"), v.literal("cancelled"))),
+  documentState: v.optional(v.union(v.literal("missing"), v.literal("requested"), v.literal("processing"), v.literal("partial"), v.literal("available"), v.literal("failed"), v.literal("stale"), v.literal("cancelled"))),
   completedAt: v.optional(v.string()), completedBy: v.optional(v.string()), completionReason: v.optional(v.string()), reopenedAt: v.optional(v.string()),
   doneAt: v.optional(v.string()), doneBy: v.optional(v.string()), forgottenAt: v.optional(v.string()), forgottenReason: v.optional(v.string()), hiddenAt: v.optional(v.string()), financialRevision: v.optional(v.number())
 };

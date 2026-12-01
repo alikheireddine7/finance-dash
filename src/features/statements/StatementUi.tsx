@@ -1,5 +1,6 @@
 import { simpleStatementText, statementStatusLabels } from "./statementWords";
-import type { ReactNode } from "react";
+import { useState, type ReactNode } from "react";
+import type { StatementCompletion } from "../../../shared/statements";
 import { Loader2, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
@@ -20,6 +21,27 @@ export function jsonRequest(method: string, value: unknown): RequestInit {
 
 export function ErrorMessage({ error }: { error: string }) {
   return error ? <p className="inline-error statement-error" role="alert">{simpleStatementText(error)}</p> : null;
+}
+
+export async function undoStatementCompletion(completion: Pick<StatementCompletion, "transactionId" | "revision">) {
+  const [result] = await statementRequest<Array<{ outcome: string; message: string }>>("/transactions/actions", jsonRequest("POST", {
+    ids: [completion.transactionId], action: "reopen", expectedRevision: completion.revision, reason: "Undo document completion",
+  }));
+  if (result.outcome !== "success") throw new Error(result.message);
+}
+
+export function StatementCompletionUndo({ completion, onSaved, message = "Transaction completed." }: { completion: StatementCompletion; onSaved: () => void; message?: string }) {
+  const [busy, setBusy] = useState(false), [undone, setUndone] = useState(false), [error, setError] = useState("");
+  return <div className="row-actions">
+    {undone ? <span role="status">Transaction returned to Pending. The file is still attached.</span> : <><span>{message}</span>{completion.canUndo && <Button type="button" variant="outline" size="sm" disabled={busy} onClick={async () => {
+      setBusy(true);
+      setError("");
+      try { await undoStatementCompletion(completion); setUndone(true); onSaved(); }
+      catch (error) { setError(error instanceof Error ? error.message : "Completion could not be undone"); }
+      finally { setBusy(false); }
+    }}>Undo completion</Button>}</>}
+    <ErrorMessage error={error} />
+  </div>;
 }
 
 export function StatementModal({ title, busy = false, onClose, children, wide = false }: {

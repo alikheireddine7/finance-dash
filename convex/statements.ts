@@ -3,6 +3,7 @@ import { statementActionPermissions, statementCardLabel, statementQueueStatus } 
 import { applyStatementRules } from "./statementAutomation";
 import { enqueueMerchant } from "./statementIntelligence";
 import { statementMember, requireScope, canReadScope, requirePermission, validateAccount } from "./statementAccess";
+import { completeLinkedStatement, statementCompletion, statementCompletionFields } from "./statementCompletion";
 import { ConvexError, v } from "convex/values";
 import { query, mutation, internalMutation, internalQuery, type QueryCtx, type MutationCtx } from "./_generated/server";
 import { internal } from "./_generated/api";
@@ -123,7 +124,7 @@ export const attachTransactionFile = mutation({
     }
     await ctx.db.patch(row._id, {
       documentIds: [...row.documentIds, id], documentState: "available", revision, updatedAt: at,
-      ...(completed ? { status: "completed", reviewState: "reviewed", completedAt: at, completedBy: access.actor, completionReason: "uploaded_pdf", reopenedAt: undefined } : {}),
+      ...(completed ? statementCompletionFields(access.actor, at, "uploaded_pdf") : {}),
     });
     await audit(ctx, access.actor, "transaction", row._id, "document_attached", JSON.stringify({ documentId: id, fileName: args.fileName }));
     if (completed) await audit(ctx, access.actor, "transaction", row._id, "complete", JSON.stringify({ documentId: id, reason: "uploaded_pdf" }));
@@ -408,30 +409,39 @@ export const reviewDocument = mutation({ args: { ...authArgs, id: documentId, co
   if(args.reviewed)for(const id of doc.transactionIds)await applyStatementRules(ctx,id);
   await audit(ctx, access.actor, "document", doc._id, "reviewed", JSON.stringify({ before: { companyId: doc.companyId, documentType: doc.documentType, amount: extractedDetails(doc.extracted).amount, currency: extractedDetails(doc.extracted).currency, counterparty: extractedDetails(doc.extracted).counterparty, reference: extractedDetails(doc.extracted).reference, issueDate: extractedDetails(doc.extracted).issueDate, dueDate: extractedDetails(doc.extracted).dueDate }, after: { companyId: args.companyId, financialAccountId: args.financialAccountId, documentType: args.documentType, amount: details.amount, currency: details.currency, counterparty: details.counterparty, reference: details.reference, issueDate: details.issueDate, dueDate: details.dueDate }, reviewed: args.reviewed })); return null;
 } });
-export const linkDocument = mutation({ args: { ...authArgs, id: documentId, transactionId: recordId, amount: v.optional(v.string()), note: v.optional(v.string()), unlink: v.optional(v.boolean()) }, returns: v.null(), handler: async (ctx, args) => {
+export const linkDocument = mutation({ args: { ...authArgs, id: documentId, transactionId: recordId, amount: v.optional(v.string()), note: v.optional(v.string()), unlink: v.optional(v.boolean()) }, returns: v.union(v.null(), statementCompletion), handler: async (ctx, args) => {
   const access = await member(ctx, args, "documents"), doc = await ctx.db.get(args.id), transaction = await ctx.db.get(args.transactionId); if (!doc || !transaction || transaction.deletedAt) throw new ConvexError("Document or transaction not found"); requireScope(access, doc); requireScope(access, transaction);
   if (doc.financialAccountId !== transaction.financialAccountId) throw new ConvexError("Document and transaction financial accounts must match");
   if (transaction.status === "completed") throw new ConvexError("Reopen the completed transaction before changing document allocations");
   if (doc.companyId && transaction.companyId && doc.companyId !== transaction.companyId) throw new ConvexError("Document and transaction belong to different companies");
   const links = await ctx.db.query("statementLinks").withIndex("by_transactionId", q => q.eq("transactionId", transaction._id)).take(21), existing = links.find(link => link.documentId === doc._id);
-  if (args.unlink) { if (existing) await ctx.db.delete(existing._id); await ctx.db.patch(transaction._id, { documentIds: transaction.documentIds.filter(id => id !== doc._id), status: "pending", ...(transaction.documentIds.length === 1 && transaction.documentState === "available" && transaction.generatedInvoiceState !== "ready" ? { documentState: undefined } : {}), completedAt: undefined, completedBy: undefined, completionReason: undefined, doneAt: undefined, doneBy: undefined, revision: transaction.revision + 1, updatedAt: now() }); await ctx.db.patch(doc._id, { transactionIds: doc.transactionIds.filter(id => id !== transaction._id), updatedAt: now() }); }
+  const isInboxEvidence = doc.origin === "email" && ["invoice", "receipt"].includes(doc.documentType);
+  if (args.unlink) { if (existing) await ctx.db.delete(existing._id); await ctx.db.patch(transaction._id, { documentIds: transaction.documentIds.filter(id => id !== doc._id), status: "pending", ...(transaction.documentIds.length === 1 && (transaction.documentState === "available" || transaction.documentState === "partial") && transaction.generatedInvoiceState !== "ready" ? { documentState: undefined } : {}), completedAt: undefined, completedBy: undefined, completionReason: undefined, doneAt: undefined, doneBy: undefined, revision: transaction.revision + 1, updatedAt: now() }); await ctx.db.patch(doc._id, { transactionIds: doc.transactionIds.filter(id => id !== transaction._id), updatedAt: now() }); }
   else {
     if (doc.cancelledAt || doc.generatedInvoiceId && (await ctx.db.get(doc.generatedInvoiceId))?.state !== "ready") throw new ConvexError("This document is cancelled, stale or superseded");
     if (doc.quarantined || doc.status !== "ready") throw new ConvexError("Review the document before linking it"); if (links.length >= 20 && !existing || doc.transactionIds.length >= 100) throw new ConvexError("Document allocation limit reached");
     const allocated = links.filter(link => link._id !== existing?._id).reduce((sum, link) => sum + BigInt(link.amountMinor), 0n);
-    const amountMinor = args.amount ? statementAmountMinor(args.amount, transaction.currency) : (BigInt(transaction.amountMinor) - allocated).toString();
-    if (BigInt(amountMinor) <= 0n || allocated + BigInt(amountMinor) > BigInt(transaction.amountMinor)) throw new ConvexError("Allocation exceeds the transaction's remaining amount");
+    const remaining = BigInt(transaction.amountMinor) - allocated;
+    let available = remaining;
     if (["invoice", "receipt"].includes(doc.documentType)) {
       const money = documentMoney(doc); if (money.currency !== transaction.currency) throw new ConvexError("Document and transaction currencies must match");
       const documentLinks = await ctx.db.query("statementLinks").withIndex("by_documentId", q => q.eq("documentId", doc._id)).take(101);
       const documentAllocated = documentLinks.filter(link => link._id !== existing?._id).reduce((sum, link) => sum + BigInt(link.amountMinor), 0n);
-      if (documentAllocated + BigInt(amountMinor) > BigInt(money.amountMinor)) throw new ConvexError("Allocation exceeds the document's remaining amount");
+      available = BigInt(money.amountMinor) - documentAllocated;
     }
-    if (existing) await ctx.db.patch(existing._id, { amountMinor, note: (args.note ?? "").slice(0, 1000) }); else await ctx.db.insert("statementLinks", { transactionId: transaction._id, documentId: doc._id, amountMinor, currency: transaction.currency, note: (args.note ?? "").slice(0, 1000), createdBy: access.actor, createdAt: now() });
-    await ctx.db.patch(transaction._id, { documentIds: [...new Set([...transaction.documentIds, doc._id])], status: "pending", completedAt: undefined, completedBy: undefined, completionReason: undefined, doneAt: undefined, doneBy: undefined, revision: transaction.revision + 1, updatedAt: now() }); await ctx.db.patch(doc._id, { transactionIds: [...new Set([...doc.transactionIds, transaction._id])], updatedAt: now() });
+    const amount = args.amount ? BigInt(statementAmountMinor(args.amount, transaction.currency)) : isInboxEvidence && available < remaining ? available : remaining;
+    if (amount <= 0n || amount > remaining) throw new ConvexError("Allocation exceeds the transaction's remaining amount");
+    if (amount > available) throw new ConvexError("Allocation exceeds the document's remaining amount");
+    const amountMinor = amount.toString(), note = (args.note ?? "").slice(0, 1000);
+    if (isInboxEvidence && existing?.amountMinor === amountMinor && existing.note === note) return null;
+    if (existing) await ctx.db.patch(existing._id, { amountMinor, note }); else await ctx.db.insert("statementLinks", { transactionId: transaction._id, documentId: doc._id, amountMinor, currency: transaction.currency, note, createdBy: access.actor, createdAt: now() });
+    await ctx.db.patch(transaction._id, { documentIds: [...new Set([...transaction.documentIds, doc._id])], status: "pending", ...(isInboxEvidence ? { documentState: amount === remaining ? "available" : "partial" } : {}), completedAt: undefined, completedBy: undefined, completionReason: undefined, doneAt: isInboxEvidence ? transaction.doneAt : undefined, doneBy: isInboxEvidence ? transaction.doneBy : undefined, financialRevision: transaction.financialRevision ?? transaction.revision, revision: transaction.revision + 1, updatedAt: now() }); await ctx.db.patch(doc._id, { transactionIds: [...new Set([...doc.transactionIds, transaction._id])], updatedAt: now() });
   }
-  if(!args.unlink) await applyStatementRules(ctx,transaction._id);
-  await audit(ctx, access.actor, "transaction", transaction._id, args.unlink ? "document_unlinked" : "document_allocated", JSON.stringify({ documentId: doc._id, amount: args.amount, note: args.note })); return null;
+  await audit(ctx, access.actor, "transaction", transaction._id, args.unlink ? "document_unlinked" : "document_allocated", JSON.stringify({ documentId: doc._id, amount: args.amount, note: args.note }));
+  if (args.unlink) return null;
+  const completion = isInboxEvidence ? await completeLinkedStatement(ctx, transaction._id, access, doc._id) : undefined;
+  if (!completion) await applyStatementRules(ctx, transaction._id);
+  return completion ?? null;
 } });
 export const listLinks = query({ args: { ...authArgs, transactionId: recordId }, returns: v.array(v.object({ _id: v.id("statementLinks"), transactionId: recordId, documentId, amountMinor: v.string(), currency: v.string(), note: v.string(), createdBy: v.string(), createdAt: v.string() })), handler: async (ctx, args) => {
   const access = await member(ctx, args), transaction = await ctx.db.get(args.transactionId);

@@ -1,5 +1,5 @@
 export const statementStatusLabels: Record<string, string> = {
-  ai_generated: "AI generated", pending: "Pending", attached: "File attached", reconciled: "Checked", completed: "Completed", queued: "Waiting", processing: "Reading file", needs_review: "Needs checking", ready: "Ready", imported: "Added", importing: "Adding", failed: "Failed", duplicate: "Already saved", review: "Needs checking",
+  ai_generated: "AI generated", pending: "Pending", attached: "File attached", partial: "Partially covered", reconciled: "Checked", completed: "Completed", queued: "Waiting", processing: "Reading file", needs_review: "Needs checking", ready: "Ready", imported: "Added", importing: "Adding", failed: "Failed", duplicate: "Already saved", review: "Needs checking",
   syncing: "Updating", access_denied: "No access", access_removed: "Access removed", not_connected: "Not connected", connected: "Connected", reconnect_required: "Connect again", running: "Sending", succeeded: "Saved", uncertain: "Check result"
 };
 export const statementFieldNames: Record<string, string> = {
@@ -29,5 +29,5 @@ export function simpleStatementText(value: string): string {
   return text;
 }
 export function statementActionLabel(value: string): string {
-  return ({ reconcile: "Marked checked", complete: "Marked done", reopen: "Moved to Needs checking", trash: "Moved to Trash", restore: "Restored", document_allocated: "Document linked", document_unlinked: "Document removed", preview_corrected: "File preview corrected", processing_approved: "AI reading approved", created: "Added", updated: "Changed" } as Record<string, string>)[value] ?? statementFieldLabel(value);
+  return ({ reconcile: "Marked checked", complete: "Marked completed", done: "Marked done", reopen: "Returned to Pending", trash: "Moved to Trash", restore: "Restored", document_allocated: "Document linked", document_unlinked: "Document removed", preview_corrected: "File preview corrected", processing_approved: "AI reading approved", created: "Added", updated: "Changed" } as Record<string, string>)[value] ?? statementFieldLabel(value);
 }

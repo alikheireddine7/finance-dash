@@ -12,6 +12,77 @@ test.beforeEach(async ({ page }) => {
   });
 });
 
+test("AI Invoice completes the transaction and Undo keeps the generated PDF", async ({ page }) => {
+  const search = "AI completion demo";
+  await page.goto(`/statements?${new URLSearchParams({ company: "amg-holding", search, status: "pending" })}`);
+  const row = page.getByRole("row").filter({ hasText: search });
+  await row.getByRole("button", { name: "AI Invoice", exact: true }).click();
+  await page.getByRole("button", { name: "Generate and save", exact: true }).click();
+  const result = page.getByRole("dialog", { name: "Document saved", exact: true });
+  await expect(result.getByText("Transaction completed.")).toBeVisible();
+  const pdf = (await result.getByRole("link", { name: "View", exact: true }).getAttribute("href"))!;
+  const completed = await page.request.get(`/api/statements/transactions?${new URLSearchParams({ companyId: "amg-holding", search, status: "completed" })}`);
+  expect((await completed.json()).transactions).toMatchObject([{ status: "completed", completionReason: "generated_document" }]);
+  await result.getByRole("button", { name: "Undo completion", exact: true }).click();
+  await expect(result.getByText("Transaction returned to Pending. The file is still attached.")).toBeVisible();
+  await result.getByRole("button", { name: "Close Document saved", exact: true }).click();
+  await expect(row.getByText("Pending", { exact: true })).toBeVisible();
+  await expect(row.getByRole("link", { name: /Open invoice PDF/ })).toHaveAttribute("href", pdf);
+  const original = await page.request.get(pdf);
+  expect(original.ok()).toBe(true);
+  expect((await original.body()).subarray(0, 5).toString()).toBe("%PDF-");
+  await row.getByRole("button", { name: "AI Invoice", exact: true }).click();
+  await expect(result.getByRole("link", { name: "View", exact: true })).toHaveAttribute("href", pdf);
+  await expect(result.getByRole("button", { name: "Undo completion", exact: true })).toHaveCount(0);
+});
+
+test("Inbox matches complete full coverage, preserve original files on Undo, and keep partial coverage Pending", async ({ page }) => {
+  const inbox = "/statements?company=amg-holding&view=pending";
+  await page.goto(inbox);
+  const link = async (file: string, search: string) => {
+    await page.getByRole("button", { name: file, exact: true }).click();
+    const review = page.getByRole("dialog", { name: file, exact: true });
+    await review.getByRole("checkbox", { name: "I checked the original file and fixed the problems shown here.", exact: true }).check();
+    await review.getByRole("button", { name: "Save review", exact: true }).click();
+    await review.getByRole("button", { name: "Link a transaction", exact: true }).click();
+    const match = page.getByRole("dialog", { name: "Link document to transaction", exact: true });
+    await match.getByLabel("Search transactions", { exact: true }).fill(search);
+    await match.getByRole("combobox", { name: "Transaction", exact: true }).click();
+    await page.getByRole("option", { name: new RegExp(search) }).click();
+    await match.getByRole("button", { name: "Link evidence", exact: true }).click();
+    await expect(review).toHaveCount(0);
+  };
+  const getTransactions = async (search: string, status: string) => (await (await page.request.get(`/api/statements/transactions?${new URLSearchParams({ companyId: "amg-holding", search, status })}`)).json()).transactions;
+  const full = "Inbox demo full match";
+  await link("inbox-full-demo.pdf", full);
+  await expect(page.getByText("File linked. Transaction completed.", { exact: true })).toBeVisible();
+  const [matched] = await getTransactions(full, "completed");
+  expect(matched).toMatchObject({ completionReason: "uploaded_pdf" });
+  await page.getByRole("button", { name: "Undo completion", exact: true }).click();
+  await expect(page.getByText("Transaction returned to Pending. The file is still attached.")).toBeVisible();
+  expect(await getTransactions(full, "pending")).toMatchObject([{ documentIds: matched.documentIds, status: "pending" }]);
+  const pdf = await page.request.get(`/api/statements/documents/${matched.documentIds[0]}/file?inline=1`);
+  expect((await pdf.body()).subarray(0, 5).toString()).toBe("%PDF-");
+
+  const partial = "Inbox demo split payment";
+  await link("inbox-partial-demo.pdf", partial);
+  await expect(page.getByText("File linked.", { exact: true })).toBeVisible();
+  expect(await getTransactions(partial, "pending")).toMatchObject([{ status: "pending", documentState: "partial" }]);
+  await link("inbox-balance-demo.pdf", partial);
+  await expect(page.getByText("File linked. Transaction completed.", { exact: true })).toBeVisible();
+  const [split] = await getTransactions(partial, "completed");
+  const links = await page.request.get(`/api/statements/transactions/${split._id}/links`);
+  expect((await links.json()).map((row: { amountMinor: string }) => row.amountMinor).sort()).toEqual(["3500", "6500"]);
+  expect(split.documentIds).toHaveLength(2);
+  await page.goto(`/statements?${new URLSearchParams({ company: "amg-holding", view: "completed", search: partial })}`);
+  const completedRow = page.getByRole("row").filter({ hasText: partial });
+  await expect(completedRow.getByText("Completed", { exact: true })).toBeVisible();
+  await completedRow.getByRole("button", { name: `Actions for ${partial}`, exact: true }).click();
+  await page.getByRole("menuitem", { name: "Undo completion", exact: true }).click();
+  await expect(completedRow).toHaveCount(0);
+  expect(await getTransactions(partial, "pending")).toMatchObject([{ documentIds: split.documentIds, status: "pending" }]);
+});
+
 test("a weekly Beirut reminder appears on the Bell when it is due and can be read, edited and paused", async ({ page }) => {
   test.setTimeout(125_000);
   await page.goto("/statements?company=amg-holding");
@@ -326,6 +397,7 @@ test("AI Invoice remembers edited details, respects Use once and replaces the su
   expect(quickInvoice.draft.customerAddress).toBe(latestAddress);
   expect(quickInvoice.draft.lines[0]).toMatchObject({ description: "New saved description", amount: "250.00" });
   expect(quickInvoice.layout.design).toEqual(firstInvoice.layout.design);
+  await expect(batch.getByRole("button", { name: "Undo completion", exact: true })).toBeVisible();
 
   await openDemoWorkspace(page, companyId, "Invoice details demo");
   for (const index of [5, 6]) await page.getByRole("checkbox", { name: `Select Invoice details demo ${index}`, exact: true }).check();
@@ -338,4 +410,5 @@ test("AI Invoice remembers edited details, respects Use once and replaces the su
   await page.getByRole("option", { name: "Transaction date", exact: true }).click();
   await batch.getByRole("button", { name: "Generate sales invoices", exact: true }).click();
   await expect(batch.getByRole("status")).toHaveText("2 saved · 0 failed · 0 skipped · 0 remaining");
+  await expect(batch.getByRole("button", { name: "Undo completion", exact: true })).toHaveCount(2);
 });

@@ -126,6 +126,25 @@ test("Artec shows a compact Exact record and flags an unknown counterparty", asy
   await expect(page).toHaveURL(/direction=out/);
 });
 
+test("the company ledger identifies demo data and keeps Source and Status readable", async ({ page }) => {
+  await page.setViewportSize({ width: 1000, height: 980 });
+  await page.goto("/statements?company=amg-holding");
+  await expect(page.getByText("These are sample transactions.", { exact: false })).toBeVisible();
+  const table = page.getByRole("table");
+  const row = table.getByRole("row").filter({ hasText: "Synthetic hosting 15" });
+  await expect(row).toContainText("Manual");
+  await expect(row).toContainText("No file");
+  await expect(page.getByLabel("Transaction totals")).toContainText("Paid");
+  const source = await table.getByRole("columnheader", { name: "Source", exact: true });
+  expect(await source.evaluate(header => {
+    const bounds = header.closest(".table-wrap")!.getBoundingClientRect();
+    const source = header.getBoundingClientRect();
+    const actions = header.nextElementSibling!.getBoundingClientRect();
+    const point = document.elementFromPoint(source.left + source.width / 2, source.top + source.height / 2);
+    return source.right <= bounds.right && source.right <= actions.left + 1 && header.contains(point);
+  })).toBe(true);
+});
+
 test("MZS Bouw shows its Rompslomp connection inside transactions",async({page})=>{
   await page.goto("/statements?company=mzs-bouw&accounting=rompslomp");
   await expect(page.getByRole("heading",{name:"Rompslomp · MZS Bouw"})).toBeVisible();

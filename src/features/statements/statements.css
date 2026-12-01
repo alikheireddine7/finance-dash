@@ -61,13 +61,12 @@
 .statement-shell .data-table th { font-size: 11px; background: var(--table-head-bg); }
 .statement-transactions-table { min-height: 220px; }
 .statement-transactions-table .data-table { min-width: 1450px; }
-.statement-transactions-table.primary-columns .data-table { min-width: 1020px; }
+.statement-transactions-table.primary-columns .data-table { min-width: 840px; table-layout: fixed; }
+.statement-transactions-table.primary-columns.scoped-company .data-table { min-width: 728px; }
 .statement-transactions-table td:nth-child(2), .statement-transactions-table th:nth-child(2) { min-width: 100px; white-space: nowrap; }
 .statement-transactions-table td:nth-child(3) { min-width: 130px; }
 .statement-transactions-table td:nth-child(4) { min-width: 170px; max-width: 240px; white-space: normal; }
 .statement-transactions-table td:nth-child(5), .statement-transactions-table td:nth-child(6), .statement-transactions-table td:nth-child(7) { white-space: nowrap; }
-.statement-transactions-table td:last-child, .statement-transactions-table th:last-child { position: sticky; right: 0; background: var(--panel); box-shadow: -3px 0 4px rgba(0,0,0,.02); }
-.statement-transactions-table th:last-child { background: var(--table-head-bg); }
 .statement-shell .data-table tr[data-selected="true"] td { background: var(--active-bg); }
 .statement-text-button { display: inline-flex; align-items: center; gap: 7px; text-align: left; background: none; border: 0; color: var(--ink); padding: 0; font-weight: 500; cursor: pointer; }
 .statement-text-button > svg { flex-shrink: 0; }
@@ -325,12 +324,14 @@
 .statement-more-filters[open] summary { width: fit-content; margin-bottom: 8px; }
 .statement-more-filters > div { padding: 12px; background: var(--panel-soft); border: 1px solid var(--line); border-radius: 8px; }
 .statement-totals { gap: 8px 20px; margin: 0 0 12px; }
+.statement-preview-label { margin: 0 0 12px; color: var(--label-text); font-size: 12px; }
+.statement-preview-label strong { color: var(--ink); }
 .statement-source-tabs { margin-bottom: 16px; gap: 6px; }
 .statement-transaction-queues { border-bottom: 1px solid var(--line); gap: 6px; padding: 10px 16px; }
 .statement-queue-filters { display: flex; align-items: end; flex-wrap: wrap; gap: 10px; padding: 12px 16px; background: var(--panel-soft); border-bottom: 1px solid var(--line); }
 .statement-queue-filters > label { display: grid; gap: 5px; min-width: 110px; flex: 1 1 110px; color: var(--label-text); font-size: 12px; font-weight: 500; }
 .statement-queue-filters > label > input { width: 100%; min-width: 0; }
-.statement-transactions-table td:last-child > .row-actions { flex-wrap: wrap; }
+.statement-shell .statement-transactions-table.primary-columns .data-table td:last-child > .row-actions { width: auto; flex-wrap: wrap; }
 .statement-card-options { display: grid; gap: 10px; max-height: 40vh; min-height: 44px; overflow-y: auto; padding: 8px 4px; }
 .statement-dialog .statement-card-options label { align-items: center; flex-direction: row; gap: 12px; }
 .statement-copy-status { margin: 0; padding: 8px 16px; color: var(--muted); font-size: 12px; }
@@ -341,11 +342,24 @@
 .statement-transactions-table.primary-columns.scoped-company :is(th,td):nth-child(3),
 .statement-transactions-table.primary-columns :is(th,td):nth-child(7),
 .statement-transactions-table.primary-columns :is(th,td):nth-child(n+9):nth-child(-n+13) { display: none; }
-.statement-transactions-table.primary-columns td:nth-child(5) { white-space: normal; min-width: 170px; max-width: 280px; }
 .statement-transactions-table td:nth-child(3) { min-width: 120px; max-width: 180px; white-space: normal; }
 .statement-transactions-table td:nth-child(4) { min-width: 155px; }
 .statement-transactions-table td:last-child { width: 116px; min-width: 116px; }
-.statement-transactions-table th:last-child { background: #f5f6fc; }
+.statement-transactions-table.primary-columns { container-type: inline-size; }
+.statement-transactions-table.primary-columns th:nth-child(1) { width: 32px; }
+.statement-transactions-table.primary-columns th:nth-child(2) { width: 96px; }
+.statement-transactions-table.primary-columns th:nth-child(3) { width: 112px; }
+.statement-transactions-table.primary-columns th:nth-child(6) { width: 96px; }
+.statement-transactions-table.primary-columns th:nth-child(8) { width: 94px; }
+.statement-transactions-table.primary-columns th:nth-child(14) { width: 78px; }
+.statement-transactions-table.primary-columns th:last-child { width: 156px; }
+.statement-transactions-table.primary-columns td:is(:nth-child(3), :nth-child(4), :nth-child(5), :nth-child(14)) { min-width: 0; white-space: normal; overflow-wrap: anywhere; }
+.statement-transactions-table.primary-columns .sortable-table-label,
+.statement-transactions-table.primary-columns .statement-merchant-inline .statement-company-chip { white-space: normal; }
+.statement-transactions-table.primary-columns .data-table .statement-inline-items { flex-wrap: wrap; min-width: 0; }
+@container (min-width: 1100px) {
+  .statement-transactions-table.primary-columns th:last-child { width: 312px; }
+}
 .statement-transactions-table .status-pill { display: inline-flex; margin: 2px 4px 2px 0; }
 .statement-transactions-table .note-popover-trigger { box-shadow: none; vertical-align: middle; margin-left: 4px; }
 .statement-transactions-table .statement-company-chip { padding: 2px 5px; font-size: 11px; border-color: transparent; }

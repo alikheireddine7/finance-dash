@@ -3,7 +3,8 @@ import react from "@vitejs/plugin-react";
 import path from "node:path";
 import { defineConfig } from "vite";
 
-export default defineConfig({
+export default defineConfig(({ command }) => ({
+  define: { "import.meta.env.VITE_STATEMENTS_FIXTURE": JSON.stringify(command === "serve" && Boolean(process.env.STATEMENTS_FIXTURE_PORT)) },
   plugins: [react(), tailwindcss(), { name: "workspace-routes", configureServer(server) { server.middlewares.use((req, _res, next) => { if (/^\/(top-up|payments)\/?(?:\?|$)/.test(req.url ?? "")) req.url = "/top-up.html"; else if (/^\/statements(?:\/|\?|$)/.test(req.url ?? "")) req.url = "/statements.html"; next(); }); } }],
   resolve: {
     alias: {
@@ -17,4 +18,4 @@ export default defineConfig({
       "/api": "http://localhost:8787"
     }
   }
-});
+}));

@@ -2,6 +2,7 @@ import { defineConfig } from "@playwright/test";
 const baseURL = `http://127.0.0.1:${process.env.STATEMENTS_FIXTURE_PORT ?? 5179}`;
 export default defineConfig({
   testDir: "./tests/statements",
+  ...(process.env.STATEMENTS_FIXTURE_PROFILE === "demo" ? { testMatch: "**/demo.spec.ts" } : { testIgnore: "**/demo.spec.ts" }),
   timeout: 45000,
   workers: 1,
   use: {

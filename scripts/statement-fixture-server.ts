@@ -8,13 +8,14 @@ import { chromium } from "@playwright/test";
 import schema from "../convex/schema";
 import { api } from "../convex/_generated/api";
 import type { Id } from "../convex/_generated/dataModel";
-import { statementCompanies, statementAccounts } from "../shared/statements";
+import { statementCompanies, statementAccounts, statementContext } from "../shared/statements";
 import { handleStatementApi, type StatementEnv } from "../worker/statements";
 import { handleStatementInvoices } from "../worker/statementInvoices";
 import { handleMailboxApi } from "../worker/statementMailboxes";
 import { handleCaptureDevice } from "../worker/receiptCapture";
 import { handleExactApi } from "../worker/exact";
 import { invoiceHtml } from "../worker/statementInvoicePdf";
+import { statementDemoAccounts, statementDemoRows } from "./statement-demo-data";
 process.env.CONVEX_SERVICE_TOKEN = "isolated-statement-fixture";
 process.env.STATEMENTS_FIXTURE_PORT ??= "5179";
 const auth = { serviceToken: process.env.CONVEX_SERVICE_TOKEN, actor: "Ali" };
@@ -22,6 +23,7 @@ const fixturePort = Number(process.env.STATEMENTS_FIXTURE_PORT);
 const backendPort = Number(process.env.STATEMENTS_FIXTURE_BACKEND_PORT ?? 8796);
 const fixtureOrigin = `http://127.0.0.1:${fixturePort}`;
 const backendOrigin = `http://127.0.0.1:${backendPort}`;
+const demoProfile = process.env.STATEMENTS_FIXTURE_PROFILE === "demo";
 const modules = {
   "../convex/exact.ts": () => import("../convex/exact"),
   "../convex/statementRevolut.ts": () => import("../convex/statementRevolut"),
@@ -69,7 +71,8 @@ await t.mutation(api.statements.initialize, {
   serviceToken: auth.serviceToken,
 });
 for (const company of statementCompanies) {
-  await t.mutation(api.statementWorkspace.savePolicy, { ...auth, companyId: company.id, revision: 0, settingsJson: JSON.stringify({ salesInvoiceApproved: true, legalName: company.name, legalAddress: "SYNTHETIC - Example Lane 1", vat: "TEST-VAT-123" }) });
+  await t.mutation(api.statementWorkspace.savePolicy, { ...auth, companyId: company.id, revision: 0, settingsJson: JSON.stringify({ salesInvoiceApproved: true, legalName: demoProfile ? `Demo ${company.name}` : company.name, legalAddress: "SYNTHETIC - Example Lane 1", vat: "TEST-VAT-123" }) });
+  if (demoProfile) continue;
   await t.mutation(api.statements.saveAddress, {
     ...auth,
     companyId: company.id,
@@ -114,13 +117,35 @@ for (const company of statementCompanies) {
       })),
     });
 }
+if (demoProfile) for (const demo of statementDemoAccounts) {
+  const context = statementContext(demo.workspace);
+  for (const [index, name] of [demo.customer, demo.supplier].entries()) {
+    await t.mutation(api.statements.saveAddress, {
+      ...auth, ...context, companyId: context.companyId!, name,
+      addressLine1: `${index + 10} Sample Market Lane`, city: "Demo City", country: "NL", notes: "Fictional demo contact",
+    });
+  }
+  const ids = await t.mutation(api.statements.createTransactions, {
+    ...auth, requestId: crypto.randomUUID(), rows: statementDemoRows(demo),
+  });
+  for (const [index, action] of [[4, "request"], [5, "complete"], [6, "done"]] as const) {
+    const [result] = await t.mutation(api.statements.transactionActions, {
+      ...auth, ids: [ids[index]], action, ...(action === "complete" ? { reason: "Sample manually verified transaction" } : {}),
+    });
+    if (result.outcome !== "success") throw new Error(`Could not seed ${action} for ${demo.workspace}: ${result.message}`);
+  }
+}
 await t.run(async (ctx) => {
   const division = 1001, now = Date.now(), generation = "fixture";
   await ctx.db.insert("exactConnections", { key: "primary", state: "connected", leaseUntil: 0, nextAllowedAt: 0, lastDiscoveryAt: now });
   await ctx.db.insert("exactCompanies", { division, name: "Artec", code: "fixture", currency: "EUR", active: true, moveDate: "", discoveredAt: now });
   await ctx.db.insert("exactWorkspaceLinks", { division, companyId: "artec" });
   await ctx.db.insert("exactDatasets", { division, kind: "transactions", generation, cursor: "5", state: "ready", lastCompletedAt: now, nextRunAt: now + 3600000, attempts: 0, pages: 1 });
-  const savedLines = [
+  const savedLines = demoProfile ? [
+    { entry: "workshop", description: "Demo bank line · Workshop payment", amount: -67.80, account: null, name: null, line: 0 },
+    { entry: "workshop", description: "Demo supplier line · Workshop payment", amount: 67.80, account: "workshop-account", name: "Harbour Workshop Rentals", line: 1 },
+    { entry: "unknown", description: "Demo bank line · Unidentified card charge", amount: -21.50, account: null, name: null, line: 0 },
+  ] : [
     { entry: "hosting", description: "Synthetic bank line", amount: -30, account: null, name: null, line: 0 },
     { entry: "hosting", description: "Synthetic supplier line", amount: 30, account: "hosting-account", name: "Synthetic Hosting BV", line: 1 },
     { entry: "unknown", description: "Synthetic unidentified line", amount: -13, account: null, name: null, line: 0 },
@@ -132,6 +157,7 @@ await t.run(async (ctx) => {
       data: { ID: id, EntryID: row.entry, EntryNumber: 100 + index, LineNumber: row.line, Date: "2026-10-30", Description: row.description, Currency: "EUR", AmountFC: row.amount, Account: row.account, AccountName: row.name },
     });
   }
+  if (demoProfile) return;
   for (let i = 0; i < 2101; i++)
     await ctx.db.insert("statementTransactions", {
       companyId: "artec",
@@ -342,7 +368,7 @@ const vite = await createServer({
   },
 });
 await vite.listen();
-console.log(`Isolated synthetic Statements: ${fixtureOrigin}/statements`);
+console.log(`Isolated synthetic Statements (${demoProfile ? "demo" : "regression"}): ${fixtureOrigin}/statements`);
 process.on("SIGTERM", () => {
   void Promise.all([vite.close(), browser.close()]).then(() =>
     server.close(() => process.exit(0)),

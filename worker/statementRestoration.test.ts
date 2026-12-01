@@ -95,6 +95,30 @@ test("named card filters respect the saved company, account and source mapping",
   assert.equal((await list([])).total, 0);
 });
 
+test("a direct attachment is repeatable and Done leaves accounting evidence intact", async () => {
+  const { t, ids } = await fixture();
+  const id = ids[0];
+  const store = () => t.run(ctx => ctx.storage.store(new Blob(["original supporting file"], { type: "application/pdf" })));
+  const contentHash = "a".repeat(64);
+  const target = { ...auth, id, revision: 1, contentHash };
+  const original = await store();
+  const saved = await t.mutation(api.statements.attachTransactionFile, {
+    ...target, storageId: original, fileName: "support.pdf", contentType: "application/pdf", size: 24,
+  });
+  assert.ok(saved.id);
+  assert.deepEqual(await t.mutation(api.statements.prepareTransactionAttachment, target), saved);
+  const pending = () => t.query(api.statements.listTransactions, { ...auth, companyId: "revolut-lmd", status: "pending" });
+  assert.equal((await pending()).total, 0);
+  assert.deepEqual(await t.query(api.statements.listLinks, { ...auth, transactionId: id }), []);
+  const result = await t.mutation(api.statements.transactionActions, { ...auth, ids: [ids[1]], action: "done" });
+  assert.equal(result[0].outcome, "success");
+  const done = await t.query(api.statements.listTransactions, { ...auth, companyId: "amex-lmd", status: "done" });
+  assert.equal(done.transactions[0].status, "pending");
+  assert.equal((await t.query(api.statements.listTransactions, { ...auth, companyId: "amex-lmd", status: "pending" })).total, 0);
+  await t.mutation(api.statements.linkDocument, { ...auth, id: saved.id, transactionId: id, unlink: true });
+  assert.equal((await pending()).total, 1);
+});
+
 function begin(
   ids: ReturnType<typeof fixture> extends Promise<infer T>
     ? T extends { ids: infer I }
@@ -265,7 +289,9 @@ test("completion, Done, forgotten and visibility remain independent and reversib
       action,
       reason,
     });
-  assert.equal((await act("done"))[0].outcome, "failed");
+  assert.equal((await act("done"))[0].outcome, "success");
+  assert.equal((await t.run((ctx) => ctx.db.get(ids[0])))?.status, "pending");
+  await act("undo_done");
   await act("complete", "manual evidence reviewed");
   await act("done");
   await act("forget", "Waiting for replacement");

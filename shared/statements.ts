@@ -43,6 +43,14 @@ export interface StatementTransaction extends StatementRow, StatementWorkflow {
   deletedAt?: string;
   merchantResearch?: string; generatedInvoiceId?: string; generatedInvoiceNumber?: string; generatedInvoiceState?: "draft" | "ready"; counterpartyAddressMissing?: boolean; counterpartyKind?: "ours" | "supplier" | "customer";
 }
+
+export function statementQueueStatus(row: Pick<StatementTransaction, "status" | "doneAt" | "forgottenAt" | "documentState" | "generatedInvoiceId">): string {
+  if (row.doneAt) return "done";
+  if (row.forgottenAt) return "forgotten";
+  if (row.status === "pending" && row.documentState === "available") return row.generatedInvoiceId ? "ai_generated" : "attached";
+  return row.status;
+}
+
 export interface StatementCard { _id: string; companyId: StatementCompanyId; financialAccountId?: string; lastFour: string; label: string; source?: string; account?: string; active: boolean }
 
 export function statementCardLabel(row: Pick<StatementRow, "companyId" | "financialAccountId" | "cardLastFour" | "source" | "account">, cards: readonly StatementCard[]): string {

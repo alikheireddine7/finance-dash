@@ -24,14 +24,14 @@ export function StatementCardFilter({ labels, selected, onChange }: {
   };
 
   return <>
-    <Button variant="outline" onClick={() => { setSearch(""); setDraft(selected ?? options); }}>
+    <Button type="button" variant="outline" onClick={() => { setSearch(""); setDraft(selected ?? options); }}>
       {summary}<ChevronDown size={14} />
     </Button>
     {draft && <StatementModal title="Filter cards" onClose={() => setDraft(null)}>
       <Input type="search" aria-label="Search cards" placeholder="Search cards" value={search} onChange={event => setSearch(event.target.value)} />
       <div className="row-actions">
-        <Button variant="outline" size="sm" onClick={() => setDraft(options)}>Select all</Button>
-        <Button variant="ghost" size="sm" onClick={() => setDraft([])}>Clear</Button>
+        <Button type="button" variant="outline" size="sm" onClick={() => setDraft(options)}>Select all</Button>
+        <Button type="button" variant="ghost" size="sm" onClick={() => setDraft([])}>Clear</Button>
       </div>
       <div className="statement-card-options" role="group" aria-label="Card labels">
         {visible.map(label => <label key={label}>
@@ -44,8 +44,8 @@ export function StatementCardFilter({ labels, selected, onChange }: {
         {!visible.length && <p className="muted">No matching card labels.</p>}
       </div>
       <div className="statement-dialog-footer">
-        <Button variant="outline" onClick={() => setDraft(null)}>Cancel</Button>
-        <Button onClick={apply}>Apply</Button>
+        <Button type="button" variant="outline" onClick={() => setDraft(null)}>Cancel</Button>
+        <Button type="button" onClick={apply}>OK</Button>
       </div>
     </StatementModal>}
   </>;

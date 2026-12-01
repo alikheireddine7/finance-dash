@@ -1,5 +1,5 @@
 import { statementProcessingLeaseMs } from "../shared/statementProcessing";
-import { statementActionPermissions, statementCardLabel } from "../shared/statements";
+import { statementActionPermissions, statementCardLabel, statementQueueStatus } from "../shared/statements";
 import { applyStatementRules } from "./statementAutomation";
 import { enqueueMerchant } from "./statementIntelligence";
 import { statementMember, requireScope, canReadScope, requirePermission, validateAccount } from "./statementAccess";
@@ -24,6 +24,19 @@ function publicTransaction(doc: Doc<"statementTransactions">) { const { _creatio
 function publicDocument(doc: Doc<"statementDocuments">) { const { _creationTime: _time, storageId: _storage, contentHash: _hash, emailRawStorageId: _raw, attemptToken: _token, leaseUntil: _lease, ...row } = doc; return row; }
 function publicImport(doc: Doc<"statementImports">) { const { _creationTime: _time, contentHash: _hash, storageId: _storage, ...row } = doc; return row; }
 function publicSimple<T extends { _creationTime: number }>(doc: T) { const { _creationTime: _time, ...row } = doc; return row; }
+function matchesQueueStatus(row: Doc<"statementTransactions">, status: string | undefined) {
+  switch (status) {
+    case undefined: case "all": return true;
+    case "ai_generated": return Boolean(row.generatedInvoiceId);
+    case "done": return Boolean(row.doneAt);
+    case "forgotten": return Boolean(row.forgottenAt);
+    case "requested": return row.documentState === "requested";
+    case "unresolved": return !row.companyId || (row.companyId === "lovemedo" && !row.financialAccountId) || row.reviewReasons.length > 0;
+    case "active": return !row.doneAt && !row.forgottenAt;
+    case "pending": return statementQueueStatus(row) === "pending" && row.documentState !== "requested";
+    default: return row.status === status;
+  }
+}
 function validateRow(row: StatementRow): StatementRow {
   const validated = validateStatementInput({ ...row, amount: statementAmountDecimal(row.amountMinor, row.currency), ...(row.feeMinor ? { fee: statementAmountDecimal(row.feeMinor, row.currency) } : {}), ...(row.balanceMinor ? { balance: statementAmountDecimal(row.balanceMinor, row.currency) } : {}) });
   if (row.reviewReasons.length > 20 || row.reviewReasons.some(reason => reason.length > 500)) throw new ConvexError("Too many review notes");
@@ -31,6 +44,70 @@ function validateRow(row: StatementRow): StatementRow {
 }
 const recordId = v.id("statementTransactions");
 const documentId = v.id("statementDocuments");
+
+async function transactionForAttachment(ctx: MutationCtx, args: { serviceToken: string; actor: string; id: Id<"statementTransactions"> }) {
+  const access = await member(ctx, args, "documents");
+  const row = await ctx.db.get(args.id);
+  if (!row || row.deletedAt) throw new ConvexError("Transaction not found");
+  requireScope(access, row);
+  if (!row.companyId || (row.companyId === "lovemedo" && !row.financialAccountId)) throw new ConvexError("Choose the company and account before attaching a file");
+  return { access, row };
+}
+
+async function existingTransactionAttachment(ctx: MutationCtx, row: Doc<"statementTransactions">, hash: string) {
+  const [document] = await ctx.db.query("statementDocuments").withIndex("by_contentHash", q => q.eq("contentHash", hash)).order("desc").take(1);
+  return document && !document.cancelledAt && row.documentIds.includes(document._id) ? document : undefined;
+}
+
+export const prepareTransactionAttachment = mutation({
+  args: { ...authArgs, id: recordId, revision: v.number(), contentHash: v.string() },
+  returns: v.union(v.object({ uploadUrl: v.string() }), v.object({ id: documentId })),
+  handler: async (ctx, args) => {
+    const { row } = await transactionForAttachment(ctx, args);
+    const existing = await existingTransactionAttachment(ctx, row, `attachment:${row._id}:${args.contentHash}`);
+    if (existing) return { id: existing._id };
+    if (row.revision !== args.revision) throw new ConvexError("Transaction changed; reload before attaching");
+    if (row.status === "completed" || row.doneAt || row.forgottenAt) throw new ConvexError("Reopen the transaction before attaching a file");
+    if (row.documentIds.length >= 20) throw new ConvexError("Document limit reached");
+    return { uploadUrl: await ctx.storage.generateUploadUrl() };
+  },
+});
+
+export const attachTransactionFile = mutation({
+  args: { ...authArgs, id: recordId, revision: v.number(), storageId: v.id("_storage"), contentHash: v.string(), fileName: v.string(), contentType: v.string(), size: v.number() },
+  returns: v.union(v.object({ id: documentId }), v.object({ error: v.string() })),
+  handler: async (ctx, args) => {
+    authorize(args.serviceToken);
+    let target;
+    try {
+      target = await transactionForAttachment(ctx, args);
+    } catch (error) {
+      if (!(error instanceof ConvexError)) throw error;
+      await ctx.storage.delete(args.storageId);
+      return { error: String(error.data) };
+    }
+    const { access, row } = target;
+    const contentHash = `attachment:${row._id}:${args.contentHash}`;
+    const existing = await existingTransactionAttachment(ctx, row, contentHash);
+    if (existing) {
+      if (existing.storageId !== args.storageId) await ctx.storage.delete(args.storageId);
+      return { id: existing._id };
+    }
+    if (row.revision !== args.revision || row.status === "completed" || row.doneAt || row.forgottenAt || row.documentIds.length >= 20) {
+      await ctx.storage.delete(args.storageId);
+      return { error: "Transaction changed or can no longer accept attachments. Reload and try again." };
+    }
+    const at = now();
+    const id = await ctx.db.insert("statementDocuments", {
+      companyId: row.companyId, financialAccountId: row.financialAccountId, fileName: args.fileName, contentType: args.contentType,
+      size: args.size, storageId: args.storageId, contentHash, origin: "file", status: "ready", documentType: "supporting",
+      evidence: [], reviewReasons: [], attempts: 0, quarantined: false, transactionIds: [row._id], createdAt: at, updatedAt: at,
+    });
+    await ctx.db.patch(row._id, { documentIds: [...row.documentIds, id], documentState: "available", revision: row.revision + 1, updatedAt: at });
+    await audit(ctx, access.actor, "transaction", row._id, "document_attached", JSON.stringify({ documentId: id, fileName: args.fileName }));
+    return { id };
+  },
+});
 
 export const initialize = mutation({ args: { serviceToken: v.string() }, returns: v.null(), handler: async (ctx, args) => {
   authorize(args.serviceToken);
@@ -57,7 +134,7 @@ export const listTransactions = query({ args: { ...authArgs, scanCursor:v.option
   const cards = args.card === "unassigned" || cardLabels?.size ? await ctx.db.query("statementCards").take(200) : [];
   const scopedCards = cardLabels?.size ? cards.filter(card => canReadScope(access, card)).map(publicSimple) : [];
   const search = (args.search ?? "").trim().toLowerCase();
-  let rows = sourceRows.slice(0, 2000).filter(row => canReadScope(access, row) && (!(args.financialAccountId || context.financialAccountId) || (args.financialAccountId === "unassigned" ? !row.financialAccountId : row.financialAccountId === (args.financialAccountId || context.financialAccountId))) && (!args.card || (args.card === "unassigned" ? !row.cardLastFour || row.cardLastFour==="1003" || !cards.some(c=>c.active&&c.lastFour===row.cardLastFour&&c.companyId===row.companyId&&(!c.financialAccountId||c.financialAccountId===row.financialAccountId)&&(!c.source||c.source.toLowerCase()===row.source.toLowerCase())&&(!c.account||c.account.toLowerCase()===row.account?.toLowerCase())) : row.cardLastFour === args.card)) && (args.visibility === "all" || (args.visibility === "hidden" ? Boolean(row.hiddenAt) : !row.hiddenAt)) && (!args.pdf || args.pdf === "all" || (args.pdf === "yes" ? Boolean(row.documentIds.length || row.generatedInvoiceState === "ready") : !row.documentIds.length && row.generatedInvoiceState !== "ready")) && (!args.amountFrom || BigInt(row.amountMinor) >= BigInt(statementAmountMinor(args.amountFrom, row.currency))) && (!args.amountTo || BigInt(row.amountMinor) <= BigInt(statementAmountMinor(args.amountTo, row.currency))) && (args.companyId !== "unassigned" || !row.companyId) && Boolean(row.deletedAt) === Boolean(args.trashed) && (!args.status || args.status === "all" || (args.status === "ai_generated" ? Boolean(row.generatedInvoiceId) : (args.status === "done" ? Boolean(row.doneAt) : args.status === "forgotten" ? Boolean(row.forgottenAt) : args.status === "requested" ? row.documentState === "requested" : args.status === "unresolved" ? !row.companyId || row.companyId==="lovemedo"&&!row.financialAccountId || row.reviewReasons.length > 0 : row.status === args.status))) && (!args.direction || args.direction === "all" || row.direction === args.direction) && (!args.source || args.source === "all" || row.source === args.source) && (!args.currency || args.currency === "all" || row.currency === args.currency) && (!args.from || row.date >= args.from) && (!args.to || row.date <= args.to) && (!search || [row.description, row.counterparty, row.reference, row.account, row.cardLastFour, row.source].join(" ").toLowerCase().includes(search)));
+  let rows = sourceRows.slice(0, 2000).filter(row => canReadScope(access, row) && (!(args.financialAccountId || context.financialAccountId) || (args.financialAccountId === "unassigned" ? !row.financialAccountId : row.financialAccountId === (args.financialAccountId || context.financialAccountId))) && (!args.card || (args.card === "unassigned" ? !row.cardLastFour || row.cardLastFour==="1003" || !cards.some(c=>c.active&&c.lastFour===row.cardLastFour&&c.companyId===row.companyId&&(!c.financialAccountId||c.financialAccountId===row.financialAccountId)&&(!c.source||c.source.toLowerCase()===row.source.toLowerCase())&&(!c.account||c.account.toLowerCase()===row.account?.toLowerCase())) : row.cardLastFour === args.card)) && (args.visibility === "all" || (args.visibility === "hidden" ? Boolean(row.hiddenAt) : !row.hiddenAt)) && (!args.pdf || args.pdf === "all" || (args.pdf === "yes" ? Boolean(row.documentIds.length || row.generatedInvoiceState === "ready") : !row.documentIds.length && row.generatedInvoiceState !== "ready")) && (!args.amountFrom || BigInt(row.amountMinor) >= BigInt(statementAmountMinor(args.amountFrom, row.currency))) && (!args.amountTo || BigInt(row.amountMinor) <= BigInt(statementAmountMinor(args.amountTo, row.currency))) && (args.companyId !== "unassigned" || !row.companyId) && Boolean(row.deletedAt) === Boolean(args.trashed) && matchesQueueStatus(row, args.status) && (!args.direction || args.direction === "all" || row.direction === args.direction) && (!args.source || args.source === "all" || row.source === args.source) && (!args.currency || args.currency === "all" || row.currency === args.currency) && (!args.from || row.date >= args.from) && (!args.to || row.date <= args.to) && (!search || [row.description, row.counterparty, row.reference, row.account, row.cardLastFour, row.source, row.date, statementAmountDecimal(row.amountMinor, row.currency)].join(" ").toLowerCase().includes(search)));
   if (cardLabels) rows = cardLabels.size === 0 ? [] : rows.filter(row => cardLabels.has(statementCardLabel(row, scopedCards).toLowerCase()));
   if (args.address && args.address !== "all") {
     const known = (await Promise.all([...access.companyIds, "all" as const].map(companyId => ctx.db.query("statementAddresses").withIndex("by_companyId", q => q.eq("companyId", companyId)).take(500)))).flat();
@@ -66,7 +143,7 @@ export const listTransactions = query({ args: { ...authArgs, scanCursor:v.option
     rows = rows.filter(row => { const name = (row.counterparty ?? "").trim().toLowerCase(); const has = known.some(a => (a.companyId === "all" || a.companyId === row.companyId) && (!a.financialAccountId || a.financialAccountId===row.financialAccountId) && !a.reviewNote && a.addressLine1?.trim() && [a.name, ...(a.aliases ?? [])].some(n => n.trim().toLowerCase() === name)) || profiles.some(p => { const d = JSON.parse(p.detailsJson); return p.companyId === row.companyId && p.financialAccountId===row.financialAccountId && d.other?.name?.trim().toLowerCase() === name && d.other?.address?.trim(); }); const researched=merchants.some(m=>m.companyId===row.companyId&&m.financialAccountId===row.financialAccountId&&[m.name,...m.aliases].some(n=>n.trim().toLowerCase()===name)&&JSON.parse(m.approvedJson!).address?.trim()); return args.address === "yes" ? has||researched : !has&&!researched; });
   }
   const sort = statementSortKeys.find(key => key === args.sort) ?? "date", order = args.order === "asc" ? 1 : -1;
-  rows.sort((a, b) => { const av = sort === "status" && a.generatedInvoiceId ? "ai_generated" : a[sort] ?? "", bv = sort === "status" && b.generatedInvoiceId ? "ai_generated" : b[sort] ?? ""; const amountA = sort === "amountMinor" ? BigInt(av) * 10n ** BigInt(8 - statementCurrencyScale(a.currency)) : 0n, amountB = sort === "amountMinor" ? BigInt(bv) * 10n ** BigInt(8 - statementCurrencyScale(b.currency)) : 0n; const result = sort === "amountMinor" ? (amountA < amountB ? -1 : amountA > amountB ? 1 : 0) : String(av).localeCompare(String(bv)); return order * result || a._id.localeCompare(b._id); });
+  rows.sort((a, b) => { const av = sort === "status" ? statementQueueStatus(a) : a[sort] ?? "", bv = sort === "status" ? statementQueueStatus(b) : b[sort] ?? ""; const amountA = sort === "amountMinor" ? BigInt(av) * 10n ** BigInt(8 - statementCurrencyScale(a.currency)) : 0n, amountB = sort === "amountMinor" ? BigInt(bv) * 10n ** BigInt(8 - statementCurrencyScale(b.currency)) : 0n; const result = sort === "amountMinor" ? (amountA < amountB ? -1 : amountA > amountB ? 1 : 0) : String(av).localeCompare(String(bv)); return order * result || a._id.localeCompare(b._id); });
   const sums = new Map<string, { inMinor: bigint; outMinor: bigint }>();
   for (const row of rows) { const sum = sums.get(row.currency) ?? { inMinor: 0n, outMinor: 0n }; if (row.direction === "in") sum.inMinor += BigInt(row.amountMinor); else sum.outMinor += BigInt(row.amountMinor); sums.set(row.currency, sum); }
   const offset = args.scan ? 0 : Math.max(0, Math.floor(args.offset ?? 0));
@@ -113,6 +190,7 @@ export const updateTransaction = mutation({ args: { ...authArgs, id: recordId, e
   if (existing.revision !== args.expectedRevision) throw new ConvexError("Transaction changed; reload before saving");
   const row = validateStatementInput(args.fields); requireScope(access, row); await validateAccount(ctx, row);
   const links = await ctx.db.query("statementLinks").withIndex("by_transactionId", q => q.eq("transactionId", args.id)).take(21);
+  if (existing.documentIds.length && (row.companyId !== existing.companyId || row.financialAccountId !== existing.financialAccountId)) throw new ConvexError("Unlink documents before changing the company or account");
   if (links.length && (row.currency !== existing.currency || row.amountMinor !== existing.amountMinor || row.direction !== existing.direction || row.companyId !== existing.companyId || row.financialAccountId !== existing.financialAccountId)) throw new ConvexError("Unlink document allocations before changing company, account, amount, currency or direction");
   const identity = statementIdentity(row); if (identity) { const duplicate = await ctx.db.query("statementTransactions").withIndex("by_identity", q => q.eq("identity", identity)).unique(); if (duplicate && duplicate._id !== existing._id) throw new ConvexError("Provider transaction ID already exists"); }
   const generatedLinks = await ctx.db.query("statementInvoiceTransactions").withIndex("by_transaction", q => q.eq("transactionId", args.id)).take(201);
@@ -148,7 +226,7 @@ export const transactionActions = mutation({ args: { ...authArgs, ids: v.array(r
         for (const link of links) { const document = await ctx.db.get(link.documentId); if (!document || document.status !== "ready" || document.quarantined || document.cancelledAt) throw new ConvexError("Review each linked document"); requireScope(access, document); if (document.generatedInvoiceId) { const invoice = await ctx.db.get(document.generatedInvoiceId); if (invoice?.state !== "ready") throw new ConvexError("Regenerate stale or cancelled supporting documents first"); generated = true; } }
         patch.reviewState = "reviewed"; patch.status = action === "complete" ? "completed" : "reconciled";
         if (action === "complete") { patch.completedAt = now(); patch.completedBy = access.actor; patch.completionReason = evidenceComplete ? generated ? "generated_document" : "uploaded_pdf" : `manual_review: ${args.reason!.trim()}`; }
-      } else if (action === "done") { if (row.status !== "completed") throw new ConvexError("Complete this transaction before marking Done"); patch.doneAt = now(); patch.doneBy = access.actor; }
+      } else if (action === "done") { if (row.forgottenAt) throw new ConvexError("Undo Forget before marking Done"); patch.doneAt = now(); patch.doneBy = access.actor; }
       else if (action === "undo_done") { patch.doneAt = undefined; patch.doneBy = undefined; }
       else if (action === "reopen") { patch.status = "pending"; patch.completedAt = undefined; patch.completedBy = undefined; patch.completionReason = undefined; patch.doneAt = undefined; patch.doneBy = undefined; }
       else if (action === "trash") { if (row.status !== "pending") throw new ConvexError("Reopen before moving to Trash"); patch.deletedAt = now(); }
@@ -312,7 +390,7 @@ export const linkDocument = mutation({ args: { ...authArgs, id: documentId, tran
   if (transaction.status === "completed") throw new ConvexError("Reopen the completed transaction before changing document allocations");
   if (doc.companyId && transaction.companyId && doc.companyId !== transaction.companyId) throw new ConvexError("Document and transaction belong to different companies");
   const links = await ctx.db.query("statementLinks").withIndex("by_transactionId", q => q.eq("transactionId", transaction._id)).take(21), existing = links.find(link => link.documentId === doc._id);
-  if (args.unlink) { if (existing) await ctx.db.delete(existing._id); await ctx.db.patch(transaction._id, { documentIds: transaction.documentIds.filter(id => id !== doc._id), status: "pending", completedAt: undefined, completedBy: undefined, completionReason: undefined, doneAt: undefined, doneBy: undefined, revision: transaction.revision + 1, updatedAt: now() }); await ctx.db.patch(doc._id, { transactionIds: doc.transactionIds.filter(id => id !== transaction._id), updatedAt: now() }); }
+  if (args.unlink) { if (existing) await ctx.db.delete(existing._id); await ctx.db.patch(transaction._id, { documentIds: transaction.documentIds.filter(id => id !== doc._id), status: "pending", ...(transaction.documentIds.length === 1 && transaction.documentState === "available" && transaction.generatedInvoiceState !== "ready" ? { documentState: undefined } : {}), completedAt: undefined, completedBy: undefined, completionReason: undefined, doneAt: undefined, doneBy: undefined, revision: transaction.revision + 1, updatedAt: now() }); await ctx.db.patch(doc._id, { transactionIds: doc.transactionIds.filter(id => id !== transaction._id), updatedAt: now() }); }
   else {
     if (doc.cancelledAt || doc.generatedInvoiceId && (await ctx.db.get(doc.generatedInvoiceId))?.state !== "ready") throw new ConvexError("This document is cancelled, stale or superseded");
     if (doc.quarantined || doc.status !== "ready") throw new ConvexError("Review the document before linking it"); if (links.length >= 20 && !existing || doc.transactionIds.length >= 100) throw new ConvexError("Document allocation limit reached");

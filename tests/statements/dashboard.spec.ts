@@ -37,7 +37,8 @@ test("company queues remember their search and page, and copy the filtered invoi
   await cards.getByRole("button", { name: "Clear", exact: true }).click();
   await cards.getByRole("searchbox", { name: "Search cards" }).fill("5196");
   await cards.getByRole("checkbox", { name: "Card •5196" }).check();
-  await cards.getByRole("button", { name: "Apply", exact: true }).click();
+  await cards.getByRole("button", { name: "OK", exact: true }).click();
+  await page.getByRole("button", { name: "Apply", exact: true }).click();
   await expect(page.getByText("1–6 of 6", { exact: true })).toBeVisible();
   await page.getByRole("button", { name: "Copy all", exact: true }).click();
   await expect(page.getByText("Copied 6 transactions.", { exact: true })).toBeVisible();
@@ -53,6 +54,37 @@ test("company queues remember their search and page, and copy the filtered invoi
   await page.getByRole("button", { name: "Copy list", exact: true }).click();
   await expect(page.getByText("Copied 1 transaction.", { exact: true })).toBeVisible();
   expect((await page.evaluate(() => navigator.clipboard.readText())).split("\n").slice(2)).toHaveLength(1);
+});
+
+test("Attach and Done are direct row actions that return to Pending", async ({ page }) => {
+  await page.goto("/statements?company=inch-digital&search=Synthetic%20hosting%209&status=all");
+  const filters = page.getByRole("form", { name: "Transaction filters" });
+  for (const name of ["PDF", "Address", "Status", "Hidden"]) await expect(filters.getByRole("combobox", { name, exact: true })).toBeVisible();
+  await expect(filters.getByLabel("From", { exact: true })).toBeVisible();
+  await expect(filters.getByLabel("To", { exact: true })).toBeVisible();
+
+  const [chooser] = await Promise.all([
+    page.waitForEvent("filechooser"),
+    page.getByRole("button", { name: "Attach file", exact: true }).click(),
+  ]);
+  await chooser.setFiles({ name: "synthetic-receipt.png", mimeType: "image/png", buffer: Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLbtAAAAABJRU5ErkJggg==", "base64") });
+  await expect(page.getByText("File attached.", { exact: true })).toBeVisible();
+  await expect(page.getByText("No transactions match this view.")).toBeVisible();
+  await expect(filters.getByRole("combobox", { name: "Status", exact: true })).toHaveValue("Pending");
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+
+  await filters.getByRole("combobox", { name: "Status", exact: true }).click();
+  await page.getByRole("option", { name: "All", exact: true }).click();
+  await filters.getByRole("button", { name: "Apply", exact: true }).click();
+  await expect(page.locator("tbody")).toContainText("File attached");
+
+  await page.getByRole("textbox", { name: "Search transactions" }).fill("Synthetic hosting 12");
+  await page.getByRole("row").filter({ hasText: "Synthetic hosting 12" }).getByRole("button", { name: "Done", exact: true }).click();
+  await page.getByRole("dialog").getByRole("button", { name: "Mark Done", exact: true }).click();
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  await expect(page.getByText("Marked done.", { exact: true })).toBeVisible();
+  await expect(filters.getByRole("combobox", { name: "Status", exact: true })).toHaveValue("Pending");
+  await expect(page.getByText("No transactions match this view.")).toBeVisible();
 });
 
 test("Exact stays in company transactions and switches its source division with the workspace", async ({page}) => {
@@ -85,7 +117,7 @@ test("customer invoice waits for explicit tax and date choices before generation
     if (request.url().endsWith("/created-invoices/one-click") && request.method() === "POST") requests.push(request.postDataJSON());
   });
   await page.goto("/statements?company=amg-holding&search=Synthetic%20hosting%204");
-  await page.getByRole("button", { name: "Create invoice / document", exact: true }).first().click();
+  await page.getByRole("button", { name: "AI Invoice", exact: true }).first().click();
   await expect(page.getByRole("heading", { name: "Choose invoice options" })).toBeVisible();
   expect(requests).toHaveLength(0);
   await page.getByRole("button", { name: "Continue to generation" }).click();
@@ -132,7 +164,7 @@ test("nine workspaces, account filtering, sorting and responsive layouts", async
   await expect(nav.getByRole("button")).toHaveCount(9);
   await expect(
     page
-      .getByRole("button", { name: "Create invoice / document", exact: true })
+      .getByRole("button", { name: "AI Invoice", exact: true })
       .first(),
   ).toBeVisible();
   await nav.getByRole("button", { name: "Revolut LMD", exact: true }).click();
@@ -165,14 +197,14 @@ test("nine workspaces, account filtering, sorting and responsive layouts", async
 test("one click creates a saved internal document and repeated requests reuse it", async ({
   page,
 }) => {
-  await page.goto("/statements?company=artec&search=Synthetic%20hosting%2015");
+  await page.goto("/statements?company=artec&search=Synthetic%20hosting%2015&status=all");
   await expect(
     page
-      .getByRole("button", { name: "Create invoice / document", exact: true })
+      .getByRole("button", { name: "AI Invoice", exact: true })
       .first(),
   ).toBeVisible();
   await page
-    .getByRole("button", { name: "Create invoice / document", exact: true })
+    .getByRole("button", { name: "AI Invoice", exact: true })
     .first()
     .click();
   await expect(
@@ -197,7 +229,7 @@ test("one click creates a saved internal document and repeated requests reuse it
   );
   await page.getByRole("button", { name: "Close Document saved" }).click();
   await page
-    .getByRole("button", { name: "Create invoice / document", exact: true })
+    .getByRole("button", { name: "AI Invoice", exact: true })
     .first()
     .click();
   await expect(
@@ -226,7 +258,7 @@ test("missing company facts use one compact correction form", async ({
 }) => {
   await page.goto("/statements?company=artec&search=Unresolved%20Merchant");
   await page
-    .getByRole("button", { name: "Create invoice / document", exact: true })
+    .getByRole("button", { name: "AI Invoice", exact: true })
     .first()
     .click();
   await page.getByLabel("Tax treatment", { exact: true }).click();
@@ -373,7 +405,7 @@ test("regeneration saves a new version while preserving the original PDF", async
 }) => {
   await page.goto("/statements?company=artec&search=Synthetic%20hosting%2014");
   await page
-    .getByRole("button", { name: "Create invoice / document", exact: true })
+    .getByRole("button", { name: "AI Invoice", exact: true })
     .first()
     .click();
   await expect(
@@ -491,7 +523,7 @@ test("saved design previews, reference attachments and reminders work with isola
 test("bulk completion reports outcomes and Done can be reversed independently", async ({
   page,
 }) => {
-  await page.goto("/statements?company=artec&search=Synthetic%20hosting%2012");
+  await page.goto("/statements?company=artec&search=Synthetic%20hosting%2012&status=all");
   await page
     .getByRole("checkbox", { name: "Select Synthetic hosting 12", exact: true })
     .check();
@@ -512,30 +544,12 @@ test("bulk completion reports outcomes and Done can be reversed independently", 
     .click();
   await expect(dialog.locator("pre")).toContainText("success");
   await dialog.getByRole("button", { name: "Close", exact: true }).click();
-  await page
-    .getByRole("button", {
-      name: "Actions for Synthetic hosting 12",
-      exact: true,
-    })
-    .click();
-  await page.getByRole("menuitem", { name: "Mark Done", exact: true }).click();
-  await page
-    .getByRole("dialog")
-    .getByRole("button", { name: "Mark Done", exact: true })
-    .click();
-  await expect(page.getByRole("dialog").getByRole("status")).toHaveText(
-    "1 of 1 changes confirmed.",
-  );
-  await page
-    .getByRole("dialog")
-    .getByRole("button", { name: "Close", exact: true })
-    .click();
-  await page
-    .getByRole("button", {
-      name: "Actions for Synthetic hosting 12",
-      exact: true,
-    })
-    .click();
+  await page.getByRole("button", { name: "Matched", exact: true }).click();
+  await dialog.getByRole("button", { name: "Mark Done", exact: true }).click();
+  await expect(dialog).not.toBeVisible();
+  await expect(page.getByText("Marked done.", { exact: true })).toBeVisible();
+  await page.goto("/statements?company=artec&search=Synthetic%20hosting%2012&status=done");
+  await page.getByRole("button", { name: "Actions for Synthetic hosting 12", exact: true }).click();
   await page.getByRole("menuitem", { name: "Undo Done", exact: true }).click();
   await page
     .getByRole("dialog")
@@ -548,6 +562,7 @@ test("bulk completion reports outcomes and Done can be reversed independently", 
     .getByRole("dialog")
     .getByRole("button", { name: "Close", exact: true })
     .click();
+  await page.goto("/statements?company=artec&search=Synthetic%20hosting%2012&status=completed");
   await expect(
     page.locator(".statement-transactions-table tbody"),
   ).toContainText("Completed");

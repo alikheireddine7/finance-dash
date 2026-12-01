@@ -4,7 +4,7 @@ import PostalMime from "postal-mime";
 import { api } from "../convex/_generated/api";
 import type { Id } from "../convex/_generated/dataModel";
 import type { DashboardSession } from "../shared/types";
-import { isStatementCompany, statementContext, statementWorkspaces, normalizeStatementActor, parseStatementCardLabels, parseStatementCsv, statementSortKeys, statementCurrencyScale, validateStatementInput,
+import { isStatementCompany, statementContext, statementWorkspaces, normalizeStatementActor, parseStatementCardLabels, parseStatementCsv, statementSortKeys, statementQueueStatus, statementCurrencyScale, validateStatementInput,
   type StatementActor, type StatementCompanyId, type StatementCsvMapping, type StatementTransactionInput } from "../shared/statements";
 import { readBoundedResponseJson } from "../shared/boundedHttp";
 import { boundedBytes, secureHeaderMatches } from "./documentIntake";
@@ -51,22 +51,40 @@ function defaults(values: Record<string, unknown>): Partial<StatementTransaction
   return { ...context, ...(selected ? { companyId: selected } : {}), ...(typeof values.financialAccountId === "string" && values.financialAccountId ? { financialAccountId: values.financialAccountId } : {}), ...(typeof values.source === "string" && values.source.trim() ? { source: string(values.source, 100) } : {}),
     ...(typeof values.account === "string" && values.account.trim() ? { account: string(values.account, 512) } : {}), ...(typeof values.currency === "string" && values.currency.trim() ? { currency: string(values.currency, 8) } : {}) };
 }
-async function upload(request: Request): Promise<{ bytes: Uint8Array<ArrayBuffer>; name: string; type: "application/pdf" | "text/csv"; values: Record<string, unknown> }> {
+async function readUpload(request: Request, acceptedFiles: string) {
   const contentType = request.headers.get("Content-Type") ?? "";
   if (!contentType.startsWith("multipart/form-data;")) throw new Error("Upload the file using multipart/form-data");
   const bytes = await boundedBytes(request.body, maximumFileBytes + 64 * 1024);
   const form = await new Response(bytes, { headers: { "Content-Type": contentType } }).formData();
   const selected = form.get("file");
-  if (!selected || typeof selected === "string" || selected.size === 0 || selected.size > maximumFileBytes) throw new Error("Choose a PDF or CSV no larger than 15 MB");
-  const data = new Uint8Array(await selected.arrayBuffer()), name = fileName(selected.name);
-  const pdf = new TextDecoder("ascii").decode(data.subarray(0, 5)) === "%PDF-";
-  if (!pdf && (!/\.csv$/i.test(name) || data.includes(0))) throw new Error("Choose a valid PDF or UTF-8 CSV file");
+  if (!selected || typeof selected === "string" || selected.size === 0 || selected.size > maximumFileBytes) throw new Error(`Choose ${acceptedFiles} no larger than 15 MB`);
   const values: Record<string, unknown> = {};
   for (const [key, value] of form.entries()) if (key !== "file" && typeof value === "string") values[key] = value;
-  return { bytes: data, name, type: pdf ? "application/pdf" : "text/csv", values };
+  return { bytes: new Uint8Array(await selected.arrayBuffer()), name: fileName(selected.name), values };
+}
+async function upload(request: Request) {
+  const file = await readUpload(request, "a PDF or CSV");
+  const pdf = new TextDecoder("ascii").decode(file.bytes.subarray(0, 5)) === "%PDF-";
+  if (!pdf && (!/\.csv$/i.test(file.name) || file.bytes.includes(0))) throw new Error("Choose a valid PDF or UTF-8 CSV file");
+  return { ...file, type: pdf ? "application/pdf" as const : "text/csv" as const };
+}
+function attachmentContentType(bytes: Uint8Array): string {
+  const header = new TextDecoder("ascii").decode(bytes.subarray(0, 32));
+  if (header.startsWith("%PDF-")) return "application/pdf";
+  if (bytes.subarray(0, 8).join() === "137,80,78,71,13,10,26,10") return "image/png";
+  if (bytes.subarray(0, 3).join() === "255,216,255") return "image/jpeg";
+  if (header.startsWith("RIFF") && header.slice(8, 12) === "WEBP") return "image/webp";
+  if (header.slice(4, 8) === "ftyp") {
+    if (["heic", "heix", "hevc", "hevx"].includes(header.slice(8, 12))) return "image/heic";
+    if (["mif1", "msf1"].includes(header.slice(8, 12))) return "image/heif";
+  }
+  throw new Error("Choose a valid PDF, JPEG, PNG, WebP or HEIC/HEIF file");
 }
 async function saveFile(env: StatementEnv, bytes: Uint8Array<ArrayBuffer>, contentType: string): Promise<Id<"_storage">> {
   const uploadUrl = await client(env).mutation(api.statements.generateUploadUrl, service(env));
+  return saveFileAt(uploadUrl, bytes, contentType);
+}
+async function saveFileAt(uploadUrl: string, bytes: Uint8Array<ArrayBuffer>, contentType: string): Promise<Id<"_storage">> {
   const response = await fetch(uploadUrl, { method: "POST", headers: { "Content-Type": contentType }, body: new Blob([bytes]), signal: AbortSignal.timeout(30_000) });
   if (!response.ok) { await response.body?.cancel(); throw new Error("The original file could not be saved"); }
   const result = await readBoundedResponseJson<{ storageId?: string }>(response, "Statement storage", 4096);
@@ -121,7 +139,7 @@ export async function handleStatementApi(request: Request, env: StatementEnv, se
       type Page=FunctionReturnType<typeof api.statements.listTransactions>;
       const limit=query.exporting?20000:([10,25,50,100].includes(query.limit)?query.limit:50), sums=new Map<string,{inMinor:bigint;outMinor:bigint}>();let cursor:string|undefined,total=0,selected:Page["transactions"]=[];
       const started=Date.now(),key=sort as typeof statementSortKeys[number],factor=order==="asc"?1:-1;
-      const compare=(a:Page["transactions"][number],b:Page["transactions"][number])=>{const av=key==="status"&&a.generatedInvoiceId?"ai_generated":a[key]??"",bv=key==="status"&&b.generatedInvoiceId?"ai_generated":b[key]??"";if(key==="amountMinor"){const x=BigInt(av)*10n**BigInt(8-statementCurrencyScale(a.currency)),y=BigInt(bv)*10n**BigInt(8-statementCurrencyScale(b.currency));return factor*(x<y?-1:x>y?1:0)||a._id.localeCompare(b._id);}return factor*String(av).localeCompare(String(bv))||a._id.localeCompare(b._id);};
+      const compare=(a:Page["transactions"][number],b:Page["transactions"][number])=>{const av=key==="status"?statementQueueStatus(a):a[key]??"",bv=key==="status"?statementQueueStatus(b):b[key]??"";if(key==="amountMinor"){const x=BigInt(av)*10n**BigInt(8-statementCurrencyScale(a.currency)),y=BigInt(bv)*10n**BigInt(8-statementCurrencyScale(b.currency));return factor*(x<y?-1:x>y?1:0)||a._id.localeCompare(b._id);}return factor*String(av).localeCompare(String(bv))||a._id.localeCompare(b._id);};
       do {
         if(Date.now()-started>25000)throw new Error("The saved-data snapshot expired. Narrow the date range and retry; no incomplete totals are shown.");
         const page=await convex.consistentQuery(api.statements.listTransactions,{...query,scan:true,scanCursor:cursor});total+=page.total;
@@ -145,6 +163,20 @@ export async function handleStatementApi(request: Request, env: StatementEnv, se
       return json(await convex.mutation(api.statements.transactionActions, { ...credentials, ids: input.ids as Id<"statementTransactions">[], action: input.action as "reconcile" | "complete" | "reopen" | "trash" | "restore", reason: typeof input.reason === "string" ? string(input.reason) : undefined }));
     }
     const transaction = /^\/transactions\/([a-zA-Z0-9]+)$/.exec(route);
+    const attachment = /^\/transactions\/([a-zA-Z0-9]+)\/attachments$/.exec(route);
+    if (attachment && request.method === "POST") {
+      const file = await readUpload(request, "a PDF or image"), contentType = attachmentContentType(file.bytes);
+      const revision = Number(file.values.revision);
+      if (!Number.isSafeInteger(revision) || revision < 1) throw new Error("The current transaction revision is required");
+      const target = { ...credentials, id: attachment[1] as Id<"statementTransactions">, revision, contentHash: await statementHash(file.bytes) };
+      const prepared = await convex.mutation(api.statements.prepareTransactionAttachment, target);
+      if ("id" in prepared) return json(prepared);
+      const storageId = await saveFileAt(prepared.uploadUrl, file.bytes, contentType);
+      const saved = await convex.mutation(api.statements.attachTransactionFile, {
+        ...target, storageId, fileName: file.name, contentType, size: file.bytes.length,
+      });
+      return "error" in saved ? json({ message: saved.error }, 409) : json(saved, 201);
+    }
     const transactionLinks = /^\/transactions\/([a-zA-Z0-9]+)\/links$/.exec(route);
     if (transactionLinks && request.method === "GET") return json(await convex.query(api.statements.listLinks, { ...credentials, transactionId: transactionLinks[1] as Id<"statementTransactions"> }));
     if (transaction && request.method === "PATCH") {

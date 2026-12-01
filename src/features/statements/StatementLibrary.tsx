@@ -1,6 +1,5 @@
 import { useStatementAccounts } from "./StatementAccountContext";
 import { Fragment, useEffect, useState } from "react";
-import { zipSync, strToU8 } from "fflate";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -20,6 +19,7 @@ import {
   useStatementSort,
 } from "./StatementUi";
 import { companyName } from "./StatementTransactions";
+import { buildStatementArchive, statementArchiveName, statementDocumentMonth } from "./statementLibraryArchive";
 type Item = {
   id: string;
   source: "uploaded" | "generated";
@@ -70,17 +70,22 @@ const filePath = (r: Item) =>
   r.source === "generated"
     ? `/created-invoices/${r.id}/file`
     : `/documents/${r.id}/file`;
+const viewFile = (r: Item) => `/api/statements${filePath(r)}${r.source === "uploaded" ? "?inline=1" : ""}`;
 export function StatementLibrary({
   company,
   revision,
+  canDownload,
 }: {
   company: string;
   revision: number;
+  canDownload: boolean;
 }) {
   const accounts = useStatementAccounts();
   const [rows, setRows] = useState<Item[]>([]),
     [selected, setSelected] = useState<string[]>([]),
     [busy, setBusy] = useState(false),
+    [preparingArchive, setPreparingArchive] = useState(false),
+    [loaded, setLoaded] = useState(false),
     [error, setError] = useState(""),
     [notice, setNotice] = useState("");
   const [accountFilter, setAccountFilter] = useUrlState(
@@ -114,6 +119,7 @@ export function StatementLibrary({
   useEffect(() => {
     const controller = new AbortController();
     setBusy(true);
+    setLoaded(false);
     setError("");
     void (async () => {
       const all: Item[] = [];
@@ -136,7 +142,10 @@ export function StatementLibrary({
           cursor = page.continueCursor;
         }
       }
-      if (!controller.signal.aborted) setRows(all);
+      if (!controller.signal.aborted) {
+        setRows(all);
+        setLoaded(true);
+      }
     })()
       .catch((e) => {
         if (!controller.signal.aborted) setError(e.message);
@@ -146,34 +155,28 @@ export function StatementLibrary({
       });
     return () => controller.abort();
   }, [revision]);
-  const context = statementContext(company),
-    filtered = rows.filter(
-      (r) =>
-        (!context.companyId || r.companyId === context.companyId) &&
-        (!context.financialAccountId ||
-          r.financialAccountId === context.financialAccountId) &&
-        (context.financialAccountId ||
-          accountFilter === "all" ||
-          r.financialAccountId === accountFilter) &&
+  const context = statementContext(company);
+  const scopedAccount = context.financialAccountId || (accountFilter === "all" ? undefined : accountFilter);
+  const scoped = rows.filter(r => (!context.companyId || r.companyId === context.companyId) &&
+    (!scopedAccount || r.financialAccountId === scopedAccount));
+  const filtered = scoped.filter(
+      r =>
         (source === "all" || r.source === source) &&
         (downloaded === "all" ||
           Boolean(r.downloadedAt) === (downloaded === "yes")) &&
-        (!month || (r.date || r.transactionDate).startsWith(month)) &&
+        (!month || statementDocumentMonth(r) === month) &&
         (direction === "all" || direction === r.direction) &&
         [r.number, r.counterparty, r.reference, r.documentType]
           .join(" ")
           .toLowerCase()
           .includes(search.toLowerCase()),
     );
-  const groups = [
-    ...new Set(
-      filtered.map((r) =>
-        (r.date || r.transactionDate || r.createdAt).slice(0, 7),
-      ),
-    ),
-  ]
-    .sort()
-    .reverse();
+  const groups = [...new Set(filtered.map(statementDocumentMonth))].sort().reverse();
+  const monthFiles = (period: string, direction?: string) => scoped.filter(row =>
+    row.file && statementDocumentMonth(row) === period && (!direction || row.direction === direction));
+  const archiveScope = scopedAccount ? companyName(scopedAccount, accounts) : context.companyId ? companyName(context.companyId) : "Statements";
+  const archiveDisabled = busy || !loaded || !canDownload;
+  const selectedItems = filtered.filter(r => selected.includes(r.id));
   const action = async (items: Item[], action: string) => {
     setBusy(true);
     setError("");
@@ -225,69 +228,40 @@ export function StatementLibrary({
       setBusy(false);
     }
   };
-  const download = async (items: Item[]) => {
+  const download = async (items: Item[], label = `${archiveScope} documents`) => {
+    const files = items.filter(row => row.file);
+    if (!files.length || archiveDisabled) return;
     setBusy(true);
+    setPreparingArchive(true);
     setError("");
-    const results: string[] = [],
-      success: Item[] = [];
-    let files: Record<string, Uint8Array> = {},
-      size = 0,
-      count = 0,
-      part = 1;
-    const savePart = () => {
-      if (!count) return;
-      files["download-results.txt"] = strToU8(results.join("\n"));
-      const bytes = zipSync(files, { level: 0 }),
-        url = URL.createObjectURL(
-          new Blob([new Uint8Array(bytes)], { type: "application/zip" }),
-        ),
-        a = document.createElement("a");
-      a.href = url;
-      a.download = `financial-documents-part-${part++}.zip`;
-      a.click();
-      setTimeout(() => URL.revokeObjectURL(url), 60000);
-      files = {};
-      size = 0;
-      count = 0;
-    };
+    setNotice("");
     try {
-      for (const row of items) {
-        if (!row.file) {
-          results.push(`${row.number}: skipped, no saved file`);
-          continue;
-        }
-        try {
-          const response = await fetch(
-            `/api/statements${filePath(row)}${row.source === "generated" ? "?download=1" : ""}`,
-          );
-          if (!response.ok) throw new Error("Download unavailable");
-          const bytes = new Uint8Array(await response.arrayBuffer());
-          if (new TextDecoder().decode(bytes.slice(0, 5)) !== "%PDF-")
-            throw new Error("Invalid PDF response");
-          if (count >= 200 || size + bytes.length > 80 * 1024 * 1024)
-            savePart();
-          files[
-            `${row.number.replace(/[^a-zA-Z0-9_.-]/g, "_")}-${row.id}.pdf`
-          ] = bytes;
-          count++;
-          size += bytes.length;
-          success.push(row);
-          results.push(`${row.number}: download requested`);
-        } catch (e) {
-          results.push(
-            `${row.number}: failed — ${e instanceof Error ? e.message : "unavailable"}`,
-          );
-        }
-      }
-      savePart();
-      if (success.length) await action(success, "downloaded");
-      setNotice(`${part - 1} archive(s) requested.\n${results.join("\n")}`);
+      const archive = await buildStatementArchive(files.map(row => ({
+        id: row.id,
+        company: row.companyId ? companyName(row.companyId) : "Unassigned company",
+        month: statementDocumentMonth(row),
+        direction: row.direction,
+        reference: row.reference || row.number,
+        url: viewFile(row),
+      })));
+      const url = URL.createObjectURL(archive);
+      const anchor = document.createElement("a");
+      anchor.href = url;
+      anchor.download = `${statementArchiveName(label, "Statements documents")}.zip`;
+      anchor.click();
+      setTimeout(() => URL.revokeObjectURL(url), 60_000);
+      await action(files, "downloaded");
+      setNotice(result => `${files.length} ${files.length === 1 ? "file" : "files"} in ${anchor.download}.\n${result}`);
     } catch (e) {
       setError(e instanceof Error ? e.message : "Download failed");
     } finally {
+      setPreparingArchive(false);
       setBusy(false);
     }
   };
+  const downloadMonth = (period: string, direction?: string) => void download(
+    monthFiles(period, direction), `${archiveScope} ${period}${direction ? direction === "in" ? " Incoming" : " Outgoing" : ""}`,
+  );
   return (
     <section className="statement-panel statement-library">
       <div className="statement-filterbar statement-library-filters">
@@ -350,6 +324,9 @@ export function StatementLibrary({
           ]}
         />
       </div><div className="statement-library-actions row-actions">
+        {month && <Button disabled={archiveDisabled || !monthFiles(month).length} onClick={() => downloadMonth(month)}>
+          Download month ZIP
+        </Button>}
         <Button variant="outline"
           disabled={busy || !filtered.length}
           onClick={() => setSelected(filtered.map((r) => r.id))}
@@ -357,15 +334,13 @@ export function StatementLibrary({
           Select visible
         </Button>
         <Button variant="outline"
-          disabled={busy || !selected.length}
-          onClick={() =>
-            void download(filtered.filter((r) => selected.includes(r.id)))
-          }
+          disabled={archiveDisabled || !selectedItems.some(row => row.file)}
+          onClick={() => void download(selectedItems)}
         >
           Download selected
         </Button>
         <Button variant="outline"
-          disabled={busy || Boolean(error) || !filtered.length}
+          disabled={archiveDisabled || !filtered.some(row => row.file)}
           onClick={() => void download(filtered)}
         >
           Download all matching
@@ -394,7 +369,7 @@ export function StatementLibrary({
         </Button>
       </div>
       <ErrorMessage error={error} />
-      {busy && <p className="statement-panel-empty" role="status">Loading documents…</p>}
+      {busy && <p className="statement-panel-empty" role="status">{preparingArchive ? "Preparing ZIP…" : "Loading documents…"}</p>}
       {!busy && !error && !filtered.length && <p className="statement-panel-empty">No documents match these filters.</p>}
       {notice && (
         <details>
@@ -403,9 +378,7 @@ export function StatementLibrary({
         </details>
       )}
       {groups.map((group) => {
-        const items = filtered.filter((r) =>
-          (r.date || r.transactionDate || r.createdAt).startsWith(group),
-        );
+        const items = filtered.filter(r => statementDocumentMonth(r) === group);
         return (
           <section key={group}>
             <div className="statement-section-heading">
@@ -420,17 +393,15 @@ export function StatementLibrary({
               >
                 Select month
               </Button>
-              <Button disabled={busy} onClick={() => void download(items)}>
-                Download month
-              </Button>
+              {month !== group && <Button disabled={archiveDisabled || !monthFiles(group).length} onClick={() => downloadMonth(group)}>
+                {group === "Undated" ? "Download undated ZIP" : "Download month ZIP"}
+              </Button>}
               {["in", "out"].map((d) => (
                 <Button
                   key={d}
-                  disabled={busy}
+                  disabled={archiveDisabled || !monthFiles(group, d).length}
                   variant="outline"
-                  onClick={() =>
-                    void download(items.filter((r) => r.direction === d))
-                  }
+                  onClick={() => downloadMonth(group, d)}
                 >
                   Download {d === "in" ? "incoming" : "outgoing"}
                 </Button>
@@ -527,17 +498,18 @@ export function StatementLibrary({
                           </td>
                           <td>{r.downloadedAt ? "Yes" : "No"}</td>
                           <td><div className="row-actions">
-                            {r.file && (
+                            {r.file && canDownload && (
                               <>
                                 <a
                                   target="_blank"
                                   rel="noreferrer"
-                                  href={`/api/statements${filePath(r)}`}
+                                  href={viewFile(r)}
                                 >
                                   View
                                 </a>
                                 <Button
                                   variant="ghost"
+                                  disabled={archiveDisabled}
                                   onClick={() => void download([r])}
                                 >
                                   Download

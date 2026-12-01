@@ -1,4 +1,6 @@
 import { expect, test, type Page } from "@playwright/test";
+import { readFile } from "node:fs/promises";
+import { unzipSync } from "fflate";
 import { statementDemoAccounts } from "../../scripts/statement-demo-data";
 import { statementContext } from "../../shared/statements";
 
@@ -7,6 +9,79 @@ test.beforeEach(async ({ page }) => {
     const url = new URL(route.request().url());
     return url.hostname === "127.0.0.1" || url.protocol === "data:" ? route.continue() : route.abort();
   });
+});
+
+test("one month ZIP includes every saved file in the company regardless of library filters", async ({ page }, testInfo) => {
+  const month = "2026-09", company = "amg-holding";
+  await openDemoWorkspace(page, company, "");
+  const headers = { Origin: new URL(page.url()).origin };
+  const demoRows = [
+    { companyId: company, date: `${month}-03`, direction: "in", counterparty: "Cedar Bay Ventures", reference: "Client invoice", amount: "800.00" },
+    { companyId: company, date: `${month}-05`, direction: "out", counterparty: "Mosaic Meeting Rooms", reference: "Receipt/September", amount: "75.00" },
+    { companyId: company, date: `${month}-09`, direction: "out", counterparty: "Mosaic Meeting Rooms", reference: "Receipt/September", amount: "94.00" },
+    { companyId: company, date: "2026-08-09", direction: "out", counterparty: "Mosaic Meeting Rooms", reference: "August only", amount: "94.00" },
+    { companyId: "artec", date: `${month}-10`, direction: "out", counterparty: "Caliper Workshop", reference: "Artec only", amount: "90.00" },
+  ];
+  const created = await page.request.post("/api/statements/transactions", { headers, data: {
+    requestId: "demo-month-archive", rows: demoRows.map((row, i) => ({ ...row, description: `Month archive demo ${i + 1}`, source: "Demo entry", currency: "EUR" })),
+  } });
+  expect(created.ok()).toBe(true);
+  const [incoming, ...uploads] = await created.json() as string[];
+  const invoice = await page.request.post("/api/statements/created-invoices/one-click", { headers, data: {
+    ids: [incoming], requestId: "f4e215e0-8b52-4c87-9a9a-ad1514db06f2",
+    generationOptions: { taxTreatment: "vat", taxRate: "21", taxNote: "", datePolicy: "generation" },
+  } });
+  expect(invoice.ok()).toBe(true);
+  const generated = await invoice.json();
+  expect(generated.state).toBe("ready");
+  expect(generated.draft.date.slice(0, 7)).not.toBe(month);
+  const receipt = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLbtAAAAABJRU5ErkJggg==", "base64");
+  const documents: string[] = [];
+  for (const id of uploads) {
+    const attached = await page.request.post(`/api/statements/transactions/${id}/attachments`, {
+      headers, multipart: { revision: "1", file: { name: "month-demo-receipt.png", mimeType: "image/png", buffer: receipt } },
+    });
+    expect(attached.ok()).toBe(true);
+    documents.push((await attached.json()).id);
+  }
+  const query = new URLSearchParams({ company, view: "documents", documentMonth: month, documentDirection: "in", librarySource: "generated", downloaded: "no", librarySearch: "deliberately no matches" });
+  await page.goto(`/statements?${query}`);
+  await expect(page.getByText("No documents match these filters.")).toBeVisible();
+  const downloadMonth = page.getByRole("button", { name: "Download month ZIP", exact: true });
+  await expect(downloadMonth).toBeEnabled();
+
+  let downloads = 0;
+  page.on("download", () => { downloads++; });
+  const failingFile = `**/api/statements/documents/${documents[1]}/file?inline=1`;
+  await page.route(failingFile, route => route.fulfill({ status: 503 }));
+  await downloadMonth.click();
+  await expect(page.getByRole("alert")).toContainText("Could not download Receipt/September");
+  expect(downloads).toBe(0);
+  await page.unroute(failingFile);
+  const uploaded = async () => (await (await page.request.get("/api/statements/library?source=uploaded")).json()).items as Array<{ id: string; downloadedAt?: string }>;
+  expect((await uploaded()).filter(row => documents.includes(row.id) && row.downloadedAt)).toHaveLength(0);
+
+  const [archive] = await Promise.all([page.waitForEvent("download"), downloadMonth.click()]);
+  expect(archive.suggestedFilename()).toBe(`AMG Holding ${month}.zip`);
+  const archivePath = testInfo.outputPath(archive.suggestedFilename());
+  await archive.saveAs(archivePath);
+  const files = unzipSync(await readFile(archivePath));
+  const folder = `AMG Holding/${month}`;
+  expect(Object.keys(files).sort()).toEqual([
+    `${folder}/Incoming/Client invoice.pdf`, `${folder}/Outgoing/Receipt_September-2.png`, `${folder}/Outgoing/Receipt_September.png`,
+  ]);
+  for (const [path, bytes] of Object.entries(files)) {
+    if (path.endsWith(".png")) expect(Buffer.from(bytes)).toEqual(receipt);
+    else expect(Buffer.from(bytes).subarray(0, 5).toString()).toBe("%PDF-");
+  }
+  await expect(page.getByRole("button", { name: "Download month ZIP", exact: true })).toBeEnabled();
+  expect(downloads).toBe(1);
+  expect((await uploaded()).filter(row => documents.includes(row.id) && row.downloadedAt).map(row => row.id).sort()).toEqual(documents.slice(0, 2).sort());
+
+  await page.goto(`/statements?view=documents&company=${company}&documentMonth=${month}`);
+  const [outgoing] = await Promise.all([page.waitForEvent("download"), page.getByRole("button", { name: "Download outgoing", exact: true }).click()]);
+  expect(outgoing.suggestedFilename()).toBe(`AMG Holding ${month} Outgoing.zip`);
+  expect(Object.keys(unzipSync(await readFile((await outgoing.path())!))).sort()).toEqual(Object.keys(files).filter(path => path.includes("/Outgoing/")).sort());
 });
 
 async function openDemoWorkspace(page: Page, workspace: string, search: string) {

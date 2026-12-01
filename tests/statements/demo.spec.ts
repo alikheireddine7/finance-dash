@@ -121,9 +121,9 @@ test("AI Invoice remembers edited details, respects Use once and replaces the su
   expect(contact.ok()).toBe(true);
   const contactId = await contact.json();
   const created = await page.request.post("/api/statements/transactions", { headers, data: {
-    requestId: "demo-invoice-details-e2e", rows: ["50.00", "100.00", "1000.00", "250.00"].map((amount, index) => ({
+    requestId: "demo-invoice-details-e2e", rows: ["50.00", "100.00", "1000.00", "250.00", "300.00", "450.00"].map((amount, index) => ({
       companyId, counterparty: supplier, description: `Invoice details demo ${index + 1}`, date: "2026-11-29", amount,
-      currency: "EUR", direction: "out", source: "Demo entry",
+      currency: "EUR", direction: index === 5 ? "in" : "out", source: "Demo entry",
     })),
   } });
   expect(created.ok()).toBe(true);
@@ -192,4 +192,28 @@ test("AI Invoice remembers edited details, respects Use once and replaces the su
   await open(4);
   await expect(address()).toHaveValue(latestAddress);
   await expect(description()).toHaveValue("New saved description");
+  await page.getByRole("button", { name: "Close Create expense record", exact: true }).click();
+
+  await page.getByRole("button", { name: "Select transactions", exact: true }).click();
+  await page.getByRole("menuitem", { name: "Select this page (1)", exact: true }).click();
+  await page.getByRole("button", { name: "AI Invoice for selected transactions", exact: true }).click();
+  const batch = page.getByRole("dialog", { name: "Generate selected documents" });
+  await expect(batch.getByRole("status")).toHaveText("1 saved · 0 failed · 0 skipped · 0 remaining");
+  const pdf = (await batch.getByRole("link", { name: "View", exact: true }).getAttribute("href"))!;
+  const quickInvoice = await (await page.request.get(pdf.replace(/\/file$/, ""))).json();
+  expect(quickInvoice.draft.customerAddress).toBe(latestAddress);
+  expect(quickInvoice.draft.lines[0]).toMatchObject({ description: "New saved description", amount: "250.00" });
+  expect(quickInvoice.layout.design).toEqual(firstInvoice.layout.design);
+
+  await openDemoWorkspace(page, companyId, "Invoice details demo");
+  for (const index of [5, 6]) await page.getByRole("checkbox", { name: `Select Invoice details demo ${index}`, exact: true }).check();
+  await page.getByRole("button", { name: "AI Invoice for selected transactions", exact: true }).click();
+  await expect(batch.getByRole("status")).toHaveText("1 saved · 0 failed · 0 skipped · 1 remaining");
+  await batch.getByLabel("Tax treatment", { exact: true }).click();
+  await page.getByRole("option", { name: "Charge VAT", exact: true }).click();
+  await batch.getByLabel("VAT percentage").fill("21");
+  await batch.getByLabel("Invoice date", { exact: true }).click();
+  await page.getByRole("option", { name: "Transaction date", exact: true }).click();
+  await batch.getByRole("button", { name: "Generate sales invoices", exact: true }).click();
+  await expect(batch.getByRole("status")).toHaveText("2 saved · 0 failed · 0 skipped · 0 remaining");
 });

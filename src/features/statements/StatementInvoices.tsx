@@ -38,17 +38,89 @@ function ExampleEditor({ example, onClose, onSaved }: { example: Example; onClos
   return <StatementModal title={`Invoice example · ${example.issuerName}`} busy={busy} onClose={onClose}><a href={`/api/statements/invoice-examples/${example.id}/file`} target="_blank" rel="noreferrer">Open original example</a><div className="statement-fields"><label className="statement-field-full">Company details<Textarea rows={5} value={layout.sellerDetails} onChange={e => change({ ...layout, sellerDetails: e.target.value })} /></label>{(!layout.copy || layout.copy.fields.some(f => f.key === "payment")) && <label className="statement-field-full">Payment details<Textarea rows={4} value={layout.paymentDetails} onChange={e => change({ ...layout, paymentDetails: e.target.value })} /></label>}</div>{layout.copy && <details><summary>Adjust text positions</summary><div className="statement-fields">{layout.copy.fields.map((field, index) => <fieldset key={field.key}><legend>{field.key}</legend>{(["x", "y", "width", "height", "fontSize"] as const).map(key => <label key={key}>{key === "x" ? "From left" : key === "y" ? "From top" : key === "fontSize" ? "Text size" : key}<Input type="number" step="0.5" value={field[key]} onChange={e => change({ ...layout, copy: { ...layout.copy!, fields: layout.copy!.fields.map((f, i) => i === index ? { ...f, [key]: Number(e.target.value) } : f) } })} /></label>)}</fieldset>)}</div></details>}<ErrorMessage error={error} /><label className="statement-checkbox"><Checkbox checked={checked} disabled={!previewed} onCheckedChange={v => setChecked(Boolean(v))} />I checked the preview. The company details are correct, and no old customer, invoice number or amounts remain.</label><div className="statement-dialog-footer"><Button variant="outline" disabled={busy} onClick={async () => { setBusy(true); setError(""); try { setPreview(await pdfBlob(`/invoice-examples/${example.id}/preview`, jsonRequest("POST", { layout }))); setPreviewed(true); } catch (e) { setError(e instanceof Error ? e.message : "Preview failed"); } finally { setBusy(false); } }}>Preview new layout</Button><Button disabled={busy || !checked || !previewed} onClick={async () => { setBusy(true); setError(""); try { await statementRequest(`/invoice-examples/${example.id}`, jsonRequest("PATCH", { layout, confirmed: true })); onSaved(); onClose(); } catch (e) { setError(e instanceof Error ? e.message : "Example could not be saved"); } finally { setBusy(false); } }}>Save company example</Button></div>{preview && <PdfPreview url={preview} onClose={() => setPreview("")} />}</StatementModal>;
 }
 type GenerateProps = { rows: StatementTransaction[]; onClose: () => void; onSaved: () => void; generationOptions?: InvoiceGenerationOptions };
-export function CreateAiInvoice(props: GenerateProps) {
- const [choices, setChoices] = useState(emptyInvoiceGenerationChoice), [options, setOptions] = useState<InvoiceGenerationOptions>(), [error, setError] = useState("");
- const salesCount = props.rows.filter(row => row.direction === "in").length;
- if (props.rows.length === 1) return <SingleAiInvoice {...props} />;
- if (salesCount && !options) return <StatementModal title="Choose invoice options" onClose={props.onClose}><form onSubmit={event => { event.preventDefault(); try { setOptions(validateInvoiceGenerationOptions(choices)); } catch (error) { setError(error instanceof Error ? error.message : "Choose invoice options"); } }}><ErrorMessage error={error}/>{salesCount > 1 && <p>These choices apply to the {salesCount} selected customer invoices.</p>}<InvoiceGenerationFields value={choices} onChange={value => { setChoices(value); setError(""); }}/><div className="statement-dialog-footer"><Button type="submit">Continue to generation</Button></div></form></StatementModal>;
- return <BulkAiInvoices {...props} generationOptions={options} />;
+export function CreateAiInvoice({ mode, ...props }: GenerateProps & { mode: "review" | "selection" }) {
+  return mode === "review" ? <SingleAiInvoice {...props} /> : <BulkAiInvoices {...props} />;
 }
-function BulkAiInvoices({rows,onClose,onSaved,generationOptions}:GenerateProps) {
- const started=useRef(false),stop=useRef(false),[results,setResults]=useState<Array<{row:StatementTransaction;outcome:string;message:string;id?:string}>>([]),[busy,setBusy]=useState(true),[correct,setCorrect]=useState<StatementTransaction|null>(null);
- useEffect(()=>{if(started.current)return;started.current=true;void(async()=>{for(const row of rows){if(stop.current){setResults(old=>[...old,{row,outcome:"skipped",message:"Stopped by user"}]);continue;}try{const result=await statementRequest<SavedInvoice|{correctionRequired:true}>("/created-invoices/one-click",jsonRequest("POST",{requestId:crypto.randomUUID(),ids:[row._id],generationOptions}));if("correctionRequired" in result)setResults(old=>[...old,{row,outcome:"skipped",message:"Approved company details required"}]);else {setResults(old=>[...old,{row,outcome:result.state==="ready"?"success":"pending",message:result.draft.number,id:result.id}]);onSaved();}}catch(e){setResults(old=>[...old,{row,outcome:"failed",message:e instanceof Error?e.message:"Generation failed"}]);}}setBusy(false);})();},[]);
- return <StatementModal title="Generate selected documents" busy={busy} onClose={onClose}><p role="status">{results.filter(r=>r.outcome==="success").length} saved · {results.filter(r=>r.outcome==="failed").length} failed · {results.filter(r=>r.outcome==="skipped").length} skipped · {rows.length-results.length} remaining</p>{busy&&<Button variant="outline" onClick={()=>{stop.current=true;}}>Stop after current document</Button>}<ol>{results.map(r=><li key={r.row._id}>{r.row.date} · {r.row.counterparty} · {r.outcome}: {r.message}{r.id&&<a href={`/api/statements/created-invoices/${r.id}/file`} target="_blank" rel="noreferrer"> View</a>}{r.outcome==="skipped"&&r.message!=="Stopped by user"&&<Button disabled={busy} variant="ghost" onClick={()=>setCorrect(r.row)}>Correct details</Button>}</li>)}</ol>{correct&&<SingleAiInvoice rows={[correct]} onClose={()=>setCorrect(null)} onSaved={onSaved} generationOptions={generationOptions}/>}</StatementModal>;
+
+type BulkInvoiceResult = {
+  row: StatementTransaction;
+  outcome: "success" | "pending" | "skipped" | "failed";
+  message: string;
+  id?: string;
+  needsDetails?: boolean;
+};
+function BulkAiInvoices({ rows, onClose, onSaved }: GenerateProps) {
+  const started = useRef(false), stop = useRef(false);
+  const [results, setResults] = useState<BulkInvoiceResult[]>([]);
+  const [busy, setBusy] = useState(true), [correct, setCorrect] = useState<StatementTransaction | null>(null);
+  const [sales, setSales] = useState(() => rows.filter(row => row.direction === "in" && row.generatedInvoiceState !== "ready"));
+  const [choices, setChoices] = useState(emptyInvoiceGenerationChoice);
+  const [options, setOptions] = useState<InvoiceGenerationOptions>(), [error, setError] = useState("");
+
+  async function generate(selection: StatementTransaction[], generationOptions?: InvoiceGenerationOptions) {
+    stop.current = false;
+    setBusy(true);
+    for (const row of selection) {
+      let result: BulkInvoiceResult;
+      if (stop.current) {
+        result = { row, outcome: "skipped", message: "Stopped by user" };
+      } else if (row.generatedInvoiceId && row.generatedInvoiceState === "ready") {
+        result = { row, outcome: "success", message: row.generatedInvoiceNumber ?? "Existing document", id: row.generatedInvoiceId };
+      } else {
+        try {
+          const saved = await statementRequest<SavedInvoice | { correctionRequired: true }>("/created-invoices/one-click", jsonRequest("POST", {
+            requestId: crypto.randomUUID(), ids: [row._id], generationOptions,
+          }));
+          if ("correctionRequired" in saved) {
+            result = { row, outcome: "skipped", message: "Approved company details required", needsDetails: true };
+          } else if (saved.state === "ready") {
+            result = { row, outcome: "success", message: saved.draft.number, id: saved.id };
+            onSaved();
+          } else {
+            result = { row, outcome: saved.state === "failed" ? "failed" : "pending", message: saved.error || saved.draft.number };
+            onSaved();
+          }
+        } catch (error) {
+          result = { row, outcome: "failed", message: error instanceof Error ? error.message : "Generation failed" };
+        }
+      }
+      setResults(current => [...current, result]);
+    }
+    setBusy(false);
+  }
+
+  useEffect(() => {
+    if (started.current) return;
+    started.current = true;
+    void generate(rows.filter(row => row.direction === "out" || row.generatedInvoiceState === "ready"));
+  }, []);
+
+  return <StatementModal title="Generate selected documents" busy={busy} onClose={onClose}>
+    <p role="status">{results.filter(r => r.outcome === "success").length} saved · {results.filter(r => r.outcome === "failed").length} failed · {results.filter(r => r.outcome === "skipped").length} skipped · {rows.length - results.length} remaining</p>
+    {busy && <Button variant="outline" onClick={() => { stop.current = true; }}>Stop after current document</Button>}
+    {results.length > 0 && <ol>{results.map(result => <li key={result.row._id}>
+      {result.row.date} · {result.row.counterparty} · {result.outcome}: {result.message}
+      {result.id && <a href={`/api/statements/created-invoices/${result.id}/file`} target="_blank" rel="noreferrer"> View</a>}
+      {result.needsDetails && <Button disabled={busy} variant="ghost" onClick={() => setCorrect(result.row)}>Correct details</Button>}
+    </li>)}</ol>}
+    {!busy && sales.length > 0 && <form onSubmit={event => {
+      event.preventDefault();
+      try {
+        const next = validateInvoiceGenerationOptions(choices);
+        setOptions(next);
+        setSales([]);
+        void generate(sales, next);
+      } catch (error) {
+        setError(error instanceof Error ? error.message : "Choose invoice options");
+      }
+    }}>
+      <p>{sales.length === 1 ? "Choose tax and date options for the sales invoice." : `These options apply to ${sales.length} sales invoices.`}</p>
+      <ErrorMessage error={error} />
+      <InvoiceGenerationFields value={choices} onChange={value => { setChoices(value); setError(""); }} />
+      <div className="statement-dialog-footer"><Button type="submit">Generate sales invoices</Button></div>
+    </form>}
+    {correct && <SingleAiInvoice rows={[correct]} onClose={() => setCorrect(null)} onSaved={onSaved} generationOptions={correct.direction === "in" ? options : undefined} />}
+  </StatementModal>;
 }
 function SingleAiInvoice({ rows, onClose, onSaved, generationOptions }: GenerateProps) {
   const row = rows[0], sale = row.direction === "in";

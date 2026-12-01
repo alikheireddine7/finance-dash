@@ -38,7 +38,8 @@ export const statementImportPublic = v.object({ _id: v.id("statementImports"), .
 const { rows: _rows, csvText: _csv, mappingJson: _mapping, ...importSummaryFields } = importPublicFields;
 export const statementImportSummary = v.object({ _id: v.id("statementImports"), ...importSummaryFields, transactionCount: v.number(), unresolved:v.number(), rejected:v.number(), skipped:v.number() });
 export const statementAddressFields = { financialAccountId:v.optional(v.string()), companyId: v.union(statementCompany, v.literal("all")), name: v.string(), email: v.optional(v.string()), notes: v.string(), addressLine1: v.optional(v.string()), addressLine2: v.optional(v.string()), city: v.optional(v.string()), postalCode: v.optional(v.string()), country: v.optional(v.string()), invoiceName: v.optional(v.string()), vat: v.optional(v.string()), description: v.optional(v.string()), aliases: v.optional(v.array(v.string())), reviewNote: v.optional(v.string()) };
-export const statementAddressPublic = v.object({ _id: v.id("statementAddresses"), ...statementAddressFields });
+const statementAddressFreshness = { addressUpdatedAt: v.optional(v.number()), descriptionUpdatedAt: v.optional(v.number()) };
+export const statementAddressPublic = v.object({ _id: v.id("statementAddresses"), ...statementAddressFields, ...statementAddressFreshness });
 export const statementAuditFields = { entityType: v.string(), entityId: v.string(), actor: v.string(), action: v.string(), details: v.string(), createdAt: v.string() };
 export const statementAuditPublic = v.object({ _id: v.id("statementAudit"), ...statementAuditFields });
 export const statementSenderFields = { email: v.string(), actor: statementActor };
@@ -59,8 +60,8 @@ export const statementTables = {
   statementImports: defineTable(statementImportFields).index("by_contentHash", ["contentHash"]).index("by_status", ["status"]).index("by_companyId", ["companyId"]),
   statementImportEdits: defineTable({ importId: v.id("statementImports"), companyId: v.optional(statementCompany), rows: v.array(statementRow), reviewReasons: v.array(v.string()), errors: v.array(v.string()), actor: statementActor, createdAt: v.string() }).index("by_importId", ["importId"]),
   statementDocuments: defineTable(statementDocumentFields).index("by_generatedInvoiceId", ["generatedInvoiceId"]).index("by_contentHash", ["contentHash"]).index("by_status", ["status"]).index("by_companyId", ["companyId"]),
-  statementContactReferences: defineTable({ contactId:v.id("statementAddresses"),storageId:v.id("_storage"),fileName:v.string(),contentType:v.string(),size:v.number(),createdAt:v.string(),actor:v.string(),detachedAt:v.optional(v.string()) }).index("by_contact",["contactId"]),
-  statementAddresses: defineTable(statementAddressFields).index("by_companyId", ["companyId"]),
+  statementContactReferences: defineTable({ contactId:v.id("statementAddresses"),storageId:v.id("_storage"),fileName:v.string(),contentType:v.string(),size:v.number(),createdAt:v.string(),actor:v.string(),detachedAt:v.optional(v.string()) }).index("by_contact",["contactId"]).index("by_contact_and_detachedAt",["contactId","detachedAt"]),
+  statementAddresses: defineTable({ ...statementAddressFields, ...statementAddressFreshness }).index("by_companyId", ["companyId"]),
   statementSenders: defineTable(statementSenderFields).index("by_email", ["email"]),
   statementAudit: defineTable(statementAuditFields).index("by_entityId", ["entityId"])
   ,statementLinks: defineTable({ transactionId: v.id("statementTransactions"), documentId: v.id("statementDocuments"), amountMinor: v.string(), currency: v.string(), note: v.string(), createdBy: v.string(), createdAt: v.string() }).index("by_transactionId", ["transactionId"]).index("by_documentId", ["documentId"])

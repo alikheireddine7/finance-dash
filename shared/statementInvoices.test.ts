@@ -62,10 +62,22 @@ test("late saved profiles can fill missing details without overwriting user edit
   assert.deepEqual(applySavedInvoiceDetails(setup, edited, new Set(["other.address", "other.vat", "description"])), edited);
   assert.equal(applySavedInvoiceDetails(setup, emptyParties).other.address, "Remembered address");
 });
+test("Address Book changes win independently over an older invoice profile", () => {
+  const details = applySavedInvoiceDetails(savedContacts, emptyParties);
+  const profile = { revision: 1, updatedAt: 20, details: { ...details, description: "Remembered description" } };
+  const [ours, supplier] = savedContacts.addresses;
+  const changedAddress = { ...supplier, address: "New Address Book address", addressUpdatedAt: 30, descriptionUpdatedAt: 10 };
+  const setup = { profiles: [profile], addresses: [ours, changedAddress] };
+  const prefilled = applySavedInvoiceDetails(setup, emptyParties);
+  assert.equal(prefilled.other.address, changedAddress.address);
+  assert.equal(prefilled.description, "Remembered description");
+  const cleared = { ...setup, addresses: [ours, { ...changedAddress, description: "", descriptionUpdatedAt: 40 }] };
+  assert.equal(applySavedInvoiceDetails(cleared, emptyParties).description, "");
+});
 test("unknown and flagged contacts are not auto-filled and missing descriptions can use AI", () => {
   const unknown = { ...emptyParties, other: { name: "Different supplier", address: "", vat: "" } };
   assert.deepEqual(applySavedInvoiceDetails(savedContacts, unknown).other, unknown.other);
-  assert.equal(savedInvoiceDetails(savedContacts, unknown).description, "");
+  assert.equal(savedInvoiceDetails(savedContacts, unknown).description, undefined);
   const flagged = { ...savedContacts, addresses: savedContacts.addresses.map(a => a.name === "Supplier" ? { ...a, reviewNote: "Wrong company address" } : a) };
   assert.deepEqual(applySavedInvoiceDetails(flagged, emptyParties).other, emptyParties.other);
   assert.equal(applySavedInvoiceDetails(flagged, emptyParties).description, "");

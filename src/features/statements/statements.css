@@ -395,6 +395,10 @@
 .statement-dialog form > .statement-fields { align-items: end; }
 .statement-dialog fieldset { min-width: 0; }
 .statement-dialog form > fieldset:not(.statement-fields) { padding: 14px; border: 1px solid var(--line); border-radius: 8px; margin: 14px 0; }
+.statement-contact-references h3 { margin: 0 0 8px; font-size: 13px; }
+.statement-contact-references ul { display: grid; gap: 6px; margin: 0 0 8px; padding: 0; }
+.statement-contact-references li { overflow-wrap: anywhere; }
+.statement-contact-references input[type="file"] { flex: 1 1 180px; }
 .statement-dialog form > fieldset legend { padding: 0 6px; font-size: 12px; font-weight: 600; }
 .statement-shell .mono, .statement-dialog .mono { font-family: "IBM Plex Mono", monospace; }
 @media (max-width: 1200px) {

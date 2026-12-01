@@ -39,8 +39,8 @@ for (const demo of statementDemoAccounts) {
         await page.getByLabel("VAT percentage").fill("21");
         await page.getByLabel("Invoice date", { exact: true }).click();
         await page.getByRole("option", { name: "Transaction date", exact: true }).click();
-        await page.getByRole("button", { name: "Continue to generation" }).click();
       }
+      await page.getByRole("button", { name: "Generate and save", exact: true }).click();
       const dialog = page.getByRole("dialog", { name: "Document saved" });
       await expect(dialog).toBeVisible({ timeout: 25000 });
       const file = (await dialog.getByRole("link", { name: "View", exact: true }).getAttribute("href"))!;
@@ -108,4 +108,88 @@ test("demo row attachment and Done stay linked to their originating transaction"
   await page.getByRole("dialog").getByRole("button", { name: "Mark Done", exact: true }).click();
   await expect(page.getByText("Marked done.", { exact: true })).toBeVisible();
   await expect(page.getByText("No transactions match this view.")).toBeVisible();
+});
+
+test("AI Invoice remembers edited details, respects Use once and replaces the supplier reference", async ({ page }) => {
+  const companyId = "amg-holding", supplier = "Meridian Design Studio (Demo)";
+  const firstAddress = "10 Original Sample Lane", profileAddress = "20 Saved Sample Lane", latestAddress = "30 Updated Address Book Lane";
+  const savedDescription = "Saved retainer description";
+  await openDemoWorkspace(page, companyId, "");
+  const headers = { Origin: new URL(page.url()).origin };
+  const contactDetails = { companyId, name: supplier, addressLine1: firstAddress, notes: "", description: "Address Book description" };
+  const contact = await page.request.post("/api/statements/address-book", { headers, data: contactDetails });
+  expect(contact.ok()).toBe(true);
+  const contactId = await contact.json();
+  const created = await page.request.post("/api/statements/transactions", { headers, data: {
+    requestId: "demo-invoice-details-e2e", rows: ["50.00", "100.00", "1000.00", "250.00"].map((amount, index) => ({
+      companyId, counterparty: supplier, description: `Invoice details demo ${index + 1}`, date: "2026-11-29", amount,
+      currency: "EUR", direction: "out", source: "Demo entry",
+    })),
+  } });
+  expect(created.ok()).toBe(true);
+  const open = async (index: number) => {
+    await openDemoWorkspace(page, companyId, `Invoice details demo ${index}`);
+    await page.getByRole("button", { name: "AI Invoice", exact: true }).click();
+    return page.getByRole("dialog", { name: "Create expense record" });
+  };
+  const generate = async () => {
+    await page.getByRole("button", { name: "Generate and save", exact: true }).click();
+    const saved = page.getByRole("dialog", { name: "Document saved" });
+    const link = (await saved.getByRole("link", { name: "View", exact: true }).getAttribute("href"))!;
+    const response = await page.request.get(link.replace(/\/file$/, ""));
+    expect(response.ok()).toBe(true);
+    return response.json();
+  };
+  const reference = (name: string) => ({
+    name, mimeType: "image/png", buffer: Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLbtAAAAABJRU5ErkJggg==", "base64"),
+  });
+  const address = () => page.getByRole("group", { name: "Counterparty" }).getByLabel("Verified address");
+  const description = () => page.getByLabel("Description", { exact: true });
+
+  const first = await open(1);
+  await expect(address()).toHaveValue(firstAddress);
+  await expect(description()).toHaveValue("Address Book description");
+  await first.getByLabel("Reference PDF or image").setInputFiles(reference("initial-reference.png"));
+  await first.getByRole("button", { name: "Attach reference", exact: true }).click();
+  await expect(first.getByRole("link", { name: "initial-reference.png" })).toBeVisible();
+  await address().fill(profileAddress);
+  await description().fill(savedDescription);
+  await first.getByLabel("Changes to invoice details", { exact: true }).click();
+  await page.getByRole("option", { name: "Save for next time", exact: true }).click();
+  const firstInvoice = await generate();
+  expect(firstInvoice.draft.customerAddress).toBe(profileAddress);
+  expect(firstInvoice.draft.lines[0].description).toBe(savedDescription);
+
+  const updated = await page.request.patch(`/api/statements/address-book/${contactId}`, {
+    headers, data: { ...contactDetails, addressLine1: latestAddress },
+  });
+  expect(updated.ok()).toBe(true);
+  const second = await open(2);
+  await expect(address()).toHaveValue(latestAddress);
+  await expect(description()).toHaveValue(savedDescription);
+  await second.getByRole("button", { name: "Replace initial-reference.png" }).click();
+  await second.getByLabel("Reference PDF or image").setInputFiles(reference("updated-reference.png"));
+  await second.getByRole("button", { name: "Save replacement" }).click();
+  await expect(second.getByRole("link", { name: "initial-reference.png" })).toHaveCount(0);
+  const currentReference = second.getByRole("link", { name: "updated-reference.png" });
+  expect((await page.request.get((await currentReference.getAttribute("href"))!)).ok()).toBe(true);
+  await address().fill("One-time address");
+  await description().fill("One-time description");
+  await expect(second.getByLabel("Changes to invoice details", { exact: true })).toHaveText("Use once");
+  const secondInvoice = await generate();
+  expect(secondInvoice.draft.customerAddress).toBe("One-time address");
+  expect(secondInvoice.draft.lines[0].description).toBe("One-time description");
+  expect(secondInvoice.layout.design).toEqual(firstInvoice.layout.design);
+
+  const third = await open(3);
+  await expect(address()).toHaveValue(latestAddress);
+  await expect(description()).toHaveValue(savedDescription);
+  await expect(third.getByRole("link", { name: "updated-reference.png" })).toBeVisible();
+  await description().fill("New saved description");
+  await third.getByLabel("Changes to invoice details", { exact: true }).click();
+  await page.getByRole("option", { name: "Save for next time", exact: true }).click();
+  await generate();
+  await open(4);
+  await expect(address()).toHaveValue(latestAddress);
+  await expect(description()).toHaveValue("New saved description");
 });

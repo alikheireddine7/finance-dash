@@ -275,7 +275,12 @@ export async function handleStatementApi(request: Request, env: StatementEnv, se
         const bytes=new Uint8Array(await file.arrayBuffer()),magic=[...bytes.slice(0,12)];
         const valid=file.type==="application/pdf"?new TextDecoder().decode(bytes.slice(0,5))==="%PDF-":file.type==="image/png"?magic.slice(0,8).join() === "137,80,78,71,13,10,26,10":file.type==="image/jpeg"?magic[0]===255&&magic[1]===216&&magic[2]===255:new TextDecoder().decode(bytes.slice(0,4))==="RIFF"&&new TextDecoder().decode(bytes.slice(8,12))==="WEBP";
         if(!valid)throw new Error("File content does not match its type");
-        const storageId=await saveFile(env,bytes,file.type);return json(await convex.mutation(api.statements.addContactReference,{...credentials,contactId,storageId,fileName:file.name.slice(0,250),contentType:file.type}));
+        const replace=form.get("replaceId");
+        if(replace!==null && (typeof replace!=="string"||! /^[a-zA-Z0-9]{1,100}$/.test(replace))) throw new Error("Choose a saved reference to replace");
+        const storageId=await saveFile(env,bytes,file.type);
+        const result=await convex.mutation(api.statements.addContactReference,{...credentials,contactId,storageId,fileName:file.name.slice(0,250),contentType:file.type,replaceId:replace===null ? undefined : replace as Id<"statementContactReferences">});
+        if(result) throw new Error(result.error);
+        return json(null);
       }
     }
     const referenceFile=/^\/contact-references\/([a-zA-Z0-9]+)$/.exec(route);

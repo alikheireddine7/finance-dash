@@ -5,6 +5,7 @@ import schema from "../convex/schema";
 import { api, internal } from "../convex/_generated/api";
 import { statementCompanies, statementPermissions } from "../shared/statements";
 import { expenseInvoiceDesign } from "../shared/statementInvoiceDesign";
+import { applySavedInvoiceDetails, type InvoiceSavedCompanies } from "../shared/statementInvoices";
 process.env.CONVEX_SERVICE_TOKEN = "invoice-test";
 const auth = { serviceToken: "invoice-test", actor: "Ali" };
 const modules = { "../convex/statements.ts": () => import("../convex/statements"), "../convex/_generated/server.ts": () => import("../convex/_generated/server"), "../convex/statementInvoices.ts": () => import("../convex/statementInvoices") };
@@ -194,6 +195,27 @@ test("remember is optional, stale updates cannot overwrite saved details, and fa
   const updated = await t.mutation(api.statementInvoices.begin, { ...create, remember: true, profileRevision: 1, requestId: crypto.randomUUID(), plainDetailsJson: JSON.stringify({ ...pair, description: "Updated by user" }) });
   assert.ok(updated);
   assert.equal(JSON.parse(await t.query(api.statementInvoices.profile, { ...auth, companyId: "amg-holding", otherName: pair.other.name })).details.description, "Updated by user");
+});
+test("an Address Book edit changes the invoice address without replacing the saved description", async () => {
+  const { t, input } = await setup();
+  const contactDetails = { ...auth, companyId: "amg-holding" as const, name: pair.other.name, notes: "", addressLine1: "Original address", description: "Address Book description" };
+  const contactId = await t.mutation(api.statements.saveAddress, contactDetails);
+  await t.run(async ctx => { await ctx.db.patch(contactId, { addressUpdatedAt: 1, descriptionUpdatedAt: 1 }); });
+  const load = async (): Promise<InvoiceSavedCompanies> => JSON.parse(await t.query(api.statementInvoices.setup, { ...auth, ids: input.ids }));
+  const original = (await load()).addresses.find(row => row.name === pair.other.name)!;
+  const create = { ...input, remember: true, profileRevision: 0, contactVersion: original.version };
+  const invoice = await t.mutation(api.statementInvoices.begin, create);
+  await t.mutation(api.statementInvoices.discard, { ...auth, id: invoice });
+  await t.run(async ctx => {
+    const profile = await ctx.db.query("statementInvoiceProfiles").unique();
+    await ctx.db.patch(profile!._id, { updatedAt: 2 });
+  });
+  await t.mutation(api.statements.saveAddress, { ...contactDetails, id: contactId, addressLine1: "Latest address" });
+  const updated = await load();
+  const reviewed = applySavedInvoiceDetails(updated, pair);
+  assert.equal(reviewed.other.address, "Latest address");
+  assert.equal(reviewed.description, pair.description);
+  await assert.rejects(t.mutation(api.statementInvoices.begin, { ...create, requestId: crypto.randomUUID(), profileRevision: 1 }), /Address Book details changed/);
 });
 test("failed example analysis preserves the PDF and the previous approved example, and retry is serialized", async () => {
   const { t, input, storageId } = await setup();

@@ -10,7 +10,7 @@ import type { Doc, Id } from "./_generated/dataModel";
 import { statementCompanies, statementAccounts, statementContext, statementPermissions, normalizeStatementActor, validateStatementInput, statementAmountDecimal, statementAmountMinor, statementCurrencyScale, statementIdentity, statementCandidateKey, matchStatementCompany, statementSortKeys, type StatementCompanyId, type StatementRow } from "../shared/statements";
 import { statementActor, statementAddressFields, statementAddressPublic, statementAuditPublic, statementCardFields, statementCardPublic, statementCompany, statementDocumentFields, statementDocumentPublic, statementEvidence, statementFileOrigin, statementImportPublic, statementImportSummary, statementInputFields, statementRow, statementSenderPublic, statementTransactionPublic } from "./statementSchema";
 
-import { savedInvoiceDetails } from "../shared/statementInvoices";
+import { formatInvoiceContactAddress, savedInvoiceDetails } from "../shared/statementInvoices";
 import { invoiceIssuerKey } from "../shared/statementInvoiceDesign";
 const authArgs = { serviceToken: v.string(), actor: v.string() };
 const now = () => new Date().toISOString();
@@ -437,9 +437,18 @@ export const saveAddress = mutation({ args: { ...authArgs, id: v.optional(v.id("
   const peers = await ctx.db.query("statementAddresses").withIndex("by_companyId", q => q.eq("companyId", args.companyId)).take(500);
   const key = (name: string) => name.normalize("NFKC").trim().replace(/\s+/g, " ").toLowerCase();
   if (peers.some(row => row._id !== id && row.financialAccountId===args.financialAccountId && key(row.name) === key(fields.name))) throw new ConvexError("This contact is already saved for this company. Edit the saved contact instead");
-  if (id) { await ctx.db.patch(id, fields); await audit(ctx, access.actor, "address", id, "updated"); return id; }
+  const updatedAt = Date.now();
+  if (id && existing) {
+    const next = { ...existing, ...fields };
+    await ctx.db.patch(id, {
+      ...fields,
+      ...(formatInvoiceContactAddress(next) !== formatInvoiceContactAddress(existing) ? { addressUpdatedAt: updatedAt } : {}),
+      ...((next.description ?? "") !== (existing.description ?? "") ? { descriptionUpdatedAt: updatedAt } : {}),
+    });
+    await audit(ctx, access.actor, "address", id, "updated"); return id;
+  }
   if ((await ctx.db.query("statementAddresses").take(500)).length >= 500) throw new ConvexError("Address book limit reached");
-  const created = await ctx.db.insert("statementAddresses", fields); await audit(ctx, access.actor, "address", created, "created"); return created;
+  const created = await ctx.db.insert("statementAddresses", { ...fields, addressUpdatedAt: updatedAt, descriptionUpdatedAt: updatedAt }); await audit(ctx, access.actor, "address", created, "created"); return created;
 } });
 export const removeAddress = mutation({ args: { ...authArgs, id: v.id("statementAddresses") }, returns: v.null(), handler: async (ctx, args) => {
   const access = await member(ctx, args, "contacts"), row = await ctx.db.get(args.id);
@@ -466,14 +475,25 @@ export const callbackFailed = internalMutation({ args: { id: documentId, schedul
 
 export const contactReferences = query({args:{...authArgs,contactId:v.id("statementAddresses")},returns:v.string(),handler:async(ctx,args)=>{
  const access=await member(ctx,args,"contacts"),contact=await ctx.db.get(args.contactId);if(!contact)throw new ConvexError("Contact missing");checkAddressWrite(access,contact.companyId,contact.financialAccountId);
- const rows=await ctx.db.query("statementContactReferences").withIndex("by_contact",q=>q.eq("contactId",args.contactId)).take(100);
- return JSON.stringify(rows.filter(r=>!r.detachedAt).map(({storageId:_storage,...r})=>r));
+ const rows=await ctx.db.query("statementContactReferences").withIndex("by_contact_and_detachedAt",q=>q.eq("contactId",args.contactId).eq("detachedAt",undefined)).order("desc").take(100);
+ return JSON.stringify(rows.map(({storageId:_storage,...r})=>r));
 }});
-export const addContactReference = mutation({args:{...authArgs,contactId:v.id("statementAddresses"),storageId:v.id("_storage"),fileName:v.string(),contentType:v.string()},returns:v.null(),handler:async(ctx,args)=>{
+export const addContactReference = mutation({args:{...authArgs,contactId:v.id("statementAddresses"),storageId:v.id("_storage"),fileName:v.string(),contentType:v.string(),replaceId:v.optional(v.id("statementContactReferences"))},returns:v.union(v.null(), v.object({error:v.string()})),handler:async(ctx,args)=>{
  const access=await member(ctx,args,"contacts"),contact=await ctx.db.get(args.contactId);if(!contact)throw new ConvexError("Contact missing");checkAddressWrite(access,contact.companyId,contact.financialAccountId);
  const file=await ctx.db.system.get(args.storageId);if(!file||file.size>10*1024*1024||!file.size||!["application/pdf","image/png","image/jpeg","image/webp"].includes(args.contentType)||args.fileName.length>250)throw new ConvexError("Choose a PDF or image under 10 MB");
- const rows=await ctx.db.query("statementContactReferences").withIndex("by_contact",q=>q.eq("contactId",args.contactId)).take(100);if(rows.length>=100)throw new ConvexError("Contact reference limit reached");
- await ctx.db.insert("statementContactReferences",{contactId:args.contactId,storageId:args.storageId,fileName:args.fileName,contentType:args.contentType,size:file.size,createdAt:now(),actor:access.actor});await audit(ctx,access.actor,"address",contact._id,"reference_attached",args.fileName);return null;
+ const previous=args.replaceId ? await ctx.db.get(args.replaceId) : null;
+ if(args.replaceId && (!previous || previous.contactId!==contact._id || previous.detachedAt)) {
+   if(previous?.storageId !== args.storageId) await ctx.storage.delete(args.storageId);
+   return { error:"The reference changed. Reload the contact before replacing it." };
+ }
+ if(!previous) {
+   const active=await ctx.db.query("statementContactReferences").withIndex("by_contact_and_detachedAt",q=>q.eq("contactId",args.contactId).eq("detachedAt",undefined)).take(100);
+   if(active.length>=100) { await ctx.storage.delete(args.storageId); return {error:"Contact reference limit reached"}; }
+ }
+ const stamp=now();
+ if(previous) await ctx.db.patch(previous._id,{detachedAt:stamp});
+ await ctx.db.insert("statementContactReferences",{contactId:args.contactId,storageId:args.storageId,fileName:args.fileName,contentType:args.contentType,size:file.size,createdAt:stamp,actor:access.actor});
+ await audit(ctx,access.actor,"address",contact._id,previous ? "reference_replaced" : "reference_attached",args.fileName);return null;
 }});
 export const contactReferenceFile = query({args:{...authArgs,id:v.id("statementContactReferences")},returns:v.string(),handler:async(ctx,args)=>{
  const access=await member(ctx,args,"download"),row=await ctx.db.get(args.id);if(!row)throw new ConvexError("Reference missing");const contact=await ctx.db.get(row.contactId);if(!contact)throw new ConvexError("Contact missing");checkAddressWrite(access,contact.companyId,contact.financialAccountId);return JSON.stringify({url:await ctx.storage.getUrl(row.storageId),fileName:row.fileName,contentType:row.contentType});

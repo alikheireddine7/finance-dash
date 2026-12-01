@@ -18,7 +18,10 @@ export type InvoiceCompanyDetails = { name: string; address: string; vat: string
 export type InvoicePairDetails = { ours: InvoiceCompanyDetails; other: InvoiceCompanyDetails; description: string };
 export type InvoicePairProfile = { details: InvoicePairDetails; revision: number; updatedAt: number };
 export const invoiceCompanyKey = (name: string) => name.normalize("NFKC").trim().replace(/\s+/g, " ").toLowerCase();
-export type InvoiceAddress = { name: string; address: string; invoiceName?: string; vat?: string; description?: string; aliases?: string[]; reviewNote?: string };
+export type InvoiceAddress = { name: string; address: string; invoiceName?: string; vat?: string; description?: string; aliases?: string[]; reviewNote?: string; addressUpdatedAt?: number; descriptionUpdatedAt?: number; referenceContactId?: string; version?: string };
+export function formatInvoiceContactAddress(contact: { addressLine1?: string; addressLine2?: string; postalCode?: string; city?: string; country?: string }) {
+  return [contact.addressLine1, contact.addressLine2, [contact.postalCode, contact.city].filter(Boolean).join(" "), contact.country].filter(Boolean).join("\n");
+}
 export function matchingInvoiceAddress(addresses: InvoiceAddress[], name: string) {
   const key = invoiceCompanyKey(name);
   if (!key) return undefined;
@@ -40,9 +43,19 @@ export function savedInvoiceDetails(saved: InvoiceSavedCompanies, value: Invoice
   for (const side of ["ours", "other"] as const) {
     const contact = matchingInvoiceAddress(saved.addresses, value[side].name);
     if (contact?.reviewNote) continue;
-    const remembered = side === "ours" ? ownProfile?.details.ours : profile?.details.other;
-    if (remembered || contact) result[side] = { name: remembered?.name || contact?.invoiceName || contact!.name, address: remembered?.address || contact?.address || "", vat: remembered?.vat || contact?.vat || "" };
-    if (side === "other") result.description = profile?.details.description || contact?.description || "";
+    const savedProfile = side === "ours" ? ownProfile : profile;
+    const remembered = savedProfile?.details[side];
+    const newerAddress = contact?.addressUpdatedAt !== undefined && contact.addressUpdatedAt > (savedProfile?.updatedAt ?? 0);
+    if (remembered || contact) result[side] = {
+      name: remembered?.name || contact?.invoiceName || contact!.name,
+      address: newerAddress ? contact.address : remembered?.address || contact?.address || "",
+      vat: remembered?.vat || contact?.vat || "",
+    };
+    if (side === "other") {
+      const newerDescription = contact?.descriptionUpdatedAt !== undefined && contact.descriptionUpdatedAt > (profile?.updatedAt ?? 0);
+      if (newerDescription) result.description = contact.description ?? "";
+      else if (profile || contact?.description) result.description = profile?.details.description ?? contact?.description;
+    }
   }
   return result;
 }
@@ -51,9 +64,9 @@ export function applySavedInvoiceDetails(saved: InvoiceSavedCompanies | null, va
   const details = savedInvoiceDetails(saved, value), next = { ...value, ours: { ...value.ours }, other: { ...value.other } };
   for (const side of ["ours", "other"] as const) for (const field of ["name", "address", "vat"] as const) {
     const stored = details[side]?.[field];
-    if (stored && !edited.has(`${side}.${field}`)) next[side][field] = stored;
+    if (stored !== undefined && !edited.has(`${side}.${field}`)) next[side][field] = stored;
   }
-  if (details.description && !edited.has("description")) next.description = details.description;
+  if (details.description !== undefined && !edited.has("description")) next.description = details.description;
   return JSON.stringify(next) === JSON.stringify(value) ? value : next;
 }
 export function validateInvoicePair(value: unknown): InvoicePairDetails {

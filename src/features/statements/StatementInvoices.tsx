@@ -8,10 +8,11 @@ import { Textarea } from "@/components/ui/textarea";
 import { Checkbox } from "@/components/ui/checkbox";
 import { InfoPopover } from "@/components/ui/finance-visuals";
 import { statementCompanies, statementContext, type StatementAddress } from "../../../shared/statements";
-import { invoiceSelectionLimit, invoiceTotals, validateInvoiceGenerationOptions, type InvoiceGenerationOptions, type InvoiceDraft, type InvoicePairProfile, type InvoicePairDetails, type InvoiceTemplateLayout } from "../../../shared/statementInvoices";
+import { applySavedInvoiceDetails, matchingInvoiceAddress, validateInvoicePair, invoiceSelectionLimit, invoiceTotals, validateInvoiceGenerationOptions, type InvoiceGenerationOptions, type InvoiceDraft, type InvoicePairProfile, type InvoicePairDetails, type InvoiceTemplateLayout } from "../../../shared/statementInvoices";
 import { companyName, decimalAmount, type StatementTransaction } from "./StatementTransactions";
 import { ErrorMessage, SelectField, StatementModal, SubmitButton, jsonRequest, statementRequest, useStatementSort } from "./StatementUi";
-import { InvoiceCompanyDetails, matchingInvoiceProfile, useInvoiceCompanyDetails, type InvoiceSetup } from "./InvoiceCompanyDetails";
+import { matchingInvoiceProfile, type InvoiceSetup } from "./InvoiceCompanyDetails";
+import { ContactReferences } from "./StatementContactReferences";
 import { InvoiceGenerationFields, emptyInvoiceGenerationChoice } from "./InvoiceGenerationOptions";
 type Example = { id: string; companyId: string; issuerName: string; fileName: string; layout: InvoiceTemplateLayout | null; approved: boolean; analysisState?: "reading" | "failed" | "done"; analysisLeaseUntil?: number; analysisError?: string };
 const exampleStatus = (row: Example) => row.approved ? "Yes" : row.analysisState === "reading" ? "AI is reading" : row.analysisState === "failed" ? "Needs retry" : "Needs checking";
@@ -40,8 +41,9 @@ type GenerateProps = { rows: StatementTransaction[]; onClose: () => void; onSave
 export function CreateAiInvoice(props: GenerateProps) {
  const [choices, setChoices] = useState(emptyInvoiceGenerationChoice), [options, setOptions] = useState<InvoiceGenerationOptions>(), [error, setError] = useState("");
  const salesCount = props.rows.filter(row => row.direction === "in").length;
+ if (props.rows.length === 1) return <SingleAiInvoice {...props} />;
  if (salesCount && !options) return <StatementModal title="Choose invoice options" onClose={props.onClose}><form onSubmit={event => { event.preventDefault(); try { setOptions(validateInvoiceGenerationOptions(choices)); } catch (error) { setError(error instanceof Error ? error.message : "Choose invoice options"); } }}><ErrorMessage error={error}/>{salesCount > 1 && <p>These choices apply to the {salesCount} selected customer invoices.</p>}<InvoiceGenerationFields value={choices} onChange={value => { setChoices(value); setError(""); }}/><div className="statement-dialog-footer"><Button type="submit">Continue to generation</Button></div></form></StatementModal>;
- return props.rows.length===1?<SingleAiInvoice {...props} generationOptions={options}/>:<BulkAiInvoices {...props} generationOptions={options}/>;
+ return <BulkAiInvoices {...props} generationOptions={options} />;
 }
 function BulkAiInvoices({rows,onClose,onSaved,generationOptions}:GenerateProps) {
  const started=useRef(false),stop=useRef(false),[results,setResults]=useState<Array<{row:StatementTransaction;outcome:string;message:string;id?:string}>>([]),[busy,setBusy]=useState(true),[correct,setCorrect]=useState<StatementTransaction|null>(null);
@@ -49,26 +51,90 @@ function BulkAiInvoices({rows,onClose,onSaved,generationOptions}:GenerateProps) 
  return <StatementModal title="Generate selected documents" busy={busy} onClose={onClose}><p role="status">{results.filter(r=>r.outcome==="success").length} saved · {results.filter(r=>r.outcome==="failed").length} failed · {results.filter(r=>r.outcome==="skipped").length} skipped · {rows.length-results.length} remaining</p>{busy&&<Button variant="outline" onClick={()=>{stop.current=true;}}>Stop after current document</Button>}<ol>{results.map(r=><li key={r.row._id}>{r.row.date} · {r.row.counterparty} · {r.outcome}: {r.message}{r.id&&<a href={`/api/statements/created-invoices/${r.id}/file`} target="_blank" rel="noreferrer"> View</a>}{r.outcome==="skipped"&&r.message!=="Stopped by user"&&<Button disabled={busy} variant="ghost" onClick={()=>setCorrect(r.row)}>Correct details</Button>}</li>)}</ol>{correct&&<SingleAiInvoice rows={[correct]} onClose={()=>setCorrect(null)} onSaved={onSaved} generationOptions={generationOptions}/>}</StatementModal>;
 }
 function SingleAiInvoice({ rows, onClose, onSaved, generationOptions }: GenerateProps) {
-  const [requestId] = useState(() => crypto.randomUUID()), started = useRef(false);
-  const [saved, setSaved] = useState<SavedInvoice | null>(null), [setup, setSetup] = useState<InvoiceSetup | null>(null);
-  const [details, setDetails] = useState<InvoicePairDetails>({ ours: { name: companyName(rows[0].companyId), address: "", vat: "" }, other: { name: rows[0].counterparty ?? "", address: "", vat: "" }, description: "" });
-  const [busy, setBusy] = useState(true), [error, setError] = useState(""), [editing, setEditing] = useState(false),[reviewing,setReviewing]=useState(false);
-  const accept = (value: SavedInvoice | { correctionRequired: true; setup: InvoiceSetup; details: InvoicePairDetails }) => {
-    if ("correctionRequired" in value) { setSetup(value.setup); setDetails(value.details); } else { setSaved(value); onSaved(); }
+  const row = rows[0], sale = row.direction === "in";
+  const [requestId] = useState(() => crypto.randomUUID());
+  const [saved, setSaved] = useState<SavedInvoice | null>(null);
+  const [setup, setSetup] = useState<InvoiceSetup | null>(null);
+  const [details, setDetails] = useState<InvoicePairDetails | null>(null);
+  const [choices, setChoices] = useState(emptyInvoiceGenerationChoice);
+  const [remember, setRemember] = useState(false);
+  const [loading, setLoading] = useState(true), [busy, setBusy] = useState(false), [error, setError] = useState("");
+  const [editing, setEditing] = useState(false), [reviewing, setReviewing] = useState(false);
+  const contact = setup && details ? matchingInvoiceAddress(setup.addresses, details.other.name) : undefined;
+  const needsTaxChoices = sale && !generationOptions;
+  const title = saved?.state === "ready" ? "Document saved" : needsTaxChoices && !saved ? "Choose invoice options" : sale ? "Create sales invoice" : "Create expense record";
+
+  useEffect(() => {
+    const request = new AbortController();
+    const open = async () => {
+      if (row.generatedInvoiceId && row.generatedInvoiceState === "ready") {
+        setSaved(await statementRequest<SavedInvoice>(`/created-invoices/${row.generatedInvoiceId}`, { signal: request.signal }));
+        return;
+      }
+      const setup = await statementRequest<InvoiceSetup>("/created-invoices/setup", { ...jsonRequest("POST", { ids: [row._id] }), signal: request.signal });
+      const initial = {
+        ours: { name: companyName(row.companyId), address: "", vat: "" },
+        other: { name: row.counterparty ?? "", address: "", vat: "" },
+        description: row.description.slice(0, 500),
+      };
+      const prefilled = applySavedInvoiceDetails(setup, initial);
+      setDetails({ ...prefilled, ours: setup.legalIssuer ?? prefilled.ours });
+      setSetup(setup);
+    };
+    void open().catch(error => { if (!request.signal.aborted) setError(error.message); })
+      .finally(() => { if (!request.signal.aborted) setLoading(false); });
+    return () => request.abort();
+  }, [row._id, row.companyId, row.counterparty, row.description, row.generatedInvoiceId, row.generatedInvoiceState]);
+
+  useEffect(() => {
+    if (!saved || !(saved.state === "preparing" || saved.state === "draft" && saved.leaseUntil > Date.now())) return;
+    const timer = window.setTimeout(() => { void statementRequest<SavedInvoice>(`/created-invoices/${saved.id}`).then(setSaved).catch(error => setError(error.message)); }, 2000);
+    return () => window.clearTimeout(timer);
+  }, [saved]);
+
+  const generate = async () => {
+    if (!details || !setup) return;
+    setBusy(true);
+    setError("");
+    try {
+      const options = needsTaxChoices ? validateInvoiceGenerationOptions(choices) : generationOptions;
+      const reviewed = validateInvoicePair(details);
+      const document = await statementRequest<SavedInvoice>("/created-invoices", jsonRequest("POST", {
+        requestId, generationOptions: options, ids: [row._id], plainDetails: reviewed, remember,
+        profileRevision: remember ? matchingInvoiceProfile(setup, reviewed.other.name)?.revision ?? 0 : undefined,
+        contactVersion: remember ? contact?.version ?? "" : undefined,
+        draft: { number: "", date: row.date, dueDate: "", customer: "", customerAddress: "", currency: row.currency, taxMode: "included", notes: "", lines: [] },
+      }));
+      setSaved(document);
+      onSaved();
+    } catch (error) {
+      setError(error instanceof Error ? error.message : "Document generation failed");
+    } finally { setBusy(false); }
   };
-  useEffect(() => { if (started.current) return; started.current = true;
-    void statementRequest<SavedInvoice | { correctionRequired: true; setup: InvoiceSetup; details: InvoicePairDetails }>("/created-invoices/one-click", jsonRequest("POST", { requestId, generationOptions, ids: rows.map(r => r._id) })).then(accept).catch(e => setError(e.message)).finally(() => setBusy(false));
-  }, []);
-  useEffect(() => { if (!saved || !(saved.state === "preparing" || saved.state === "draft" && saved.leaseUntil > Date.now())) return; const timer = window.setTimeout(() => { void statementRequest<SavedInvoice>(`/created-invoices/${saved.id}`).then(setSaved).catch(e => setError(e.message)); }, 2000); return () => window.clearTimeout(timer); }, [saved]);
-  if(reviewing)return <TransactionReview documents={[]} transaction={rows[0]} onClose={()=>setReviewing(false)} onSaved={()=>{onSaved();onClose();}}/>;
+  if (reviewing) return <TransactionReview documents={[]} transaction={row} onClose={() => setReviewing(false)} onSaved={() => { onSaved(); onClose(); }} />;
   if (editing && saved) return <InvoiceEditor id={saved.id} onClose={onClose} onSaved={onSaved} />;
-  return <StatementModal title={saved?.state === "ready" ? "Document saved" : rows[0].direction === "in" ? "Create sales invoice" : "Create expense record"} busy={busy} onClose={onClose}>
-    {busy && <p role="status"><Loader2 className="spin" size={16} /> Preparing document…</p>}<ErrorMessage error={error || saved?.error || ""} />{error&&<><Button variant="outline" onClick={()=>setReviewing(true)}>Review transaction</Button>{rows[0].direction === "in" && <a href={`/?company=${encodeURIComponent(rows[0].financialAccountId || rows[0].companyId || "all")}&view=settings`}>Set up company invoices</a>}</>}
-    {setup && !saved && <form onSubmit={async e => { e.preventDefault(); setBusy(true); setError(""); try {
-      const value = await statementRequest<SavedInvoice>("/created-invoices", jsonRequest("POST", { requestId, generationOptions, ids: rows.map(r => r._id), plainDetails: details, remember: true, profileRevision: matchingInvoiceProfile(setup, details.other.name)?.revision ?? 0, instructions: details.description, draft: { number: "", date: rows.map(r => r.date).sort().at(-1), dueDate: "", customer: "", customerAddress: "", currency: rows[0].currency, taxMode: "included", notes: "", lines: [] } })); accept(value);
-    } catch(e) { setError(e instanceof Error ? e.message : "Document generation failed"); } finally { setBusy(false); } }}>
-      <div className="statement-fields">{(["ours", "other"] as const).map(side => <fieldset key={side}><legend>{side === "ours" ? "Legal issuer" : "Counterparty"}</legend><label>Name<Input required maxLength={250} value={details[side].name} onChange={e => setDetails({ ...details, [side]: { ...details[side], name: e.target.value } })} /></label><label>Verified address<Textarea required maxLength={600} value={details[side].address} onChange={e => setDetails({ ...details, [side]: { ...details[side], address: e.target.value } })} /></label></fieldset>)}</div>
-      <label>Description<Textarea maxLength={500} value={details.description} placeholder={rows[0].description} onChange={e => setDetails({ ...details, description: e.target.value })} /></label><div className="statement-dialog-footer"><InfoPopover label="Document type">{rows[0].direction === "in" ? "Creates a sales invoice using the saved legal issuer and your selected tax and date options." : "Creates an expense record with this supplier’s saved layout and the payment evidence. Attach the supplier’s original invoice when available."} Approved details are remembered.</InfoPopover><SubmitButton busy={busy}>Generate and save</SubmitButton></div>
+  return <StatementModal title={title} busy={busy} onClose={onClose}>
+    {(loading || busy) && <p role="status">{loading ? "Loading saved invoice details…" : "Preparing document…"}</p>}
+    <ErrorMessage error={error || saved?.error || ""} />
+    {error && <div className="row-actions"><Button variant="outline" onClick={() => setReviewing(true)}>Review transaction</Button>{sale && <a href={`/?company=${encodeURIComponent(row.financialAccountId || row.companyId || "all")}&view=settings`}>Set up company invoices</a>}</div>}
+    {setup && details && !saved && <form onSubmit={event => { event.preventDefault(); void generate(); }}>
+      <p className="statement-muted">{row.date} · {decimalAmount(row.amountMinor, row.currency)} {row.currency}</p>
+      <fieldset disabled={busy} className="statement-fields">
+        {(["ours", "other"] as const).map(side => <fieldset key={side}>
+          <legend>{side === "ours" ? "Legal issuer" : "Counterparty"}</legend>
+          <label>Name<Input required disabled={side === "ours" && Boolean(setup.legalIssuer)} maxLength={250} value={details[side].name} onChange={event => {
+            const name = event.target.value;
+            const next = { ...details, [side]: { name, address: "", vat: "" } };
+            setDetails(side === "other" ? applySavedInvoiceDetails(setup, { ...next, description: row.description.slice(0, 500) }, new Set(["ours.name", "ours.address", "ours.vat", "other.name"])) : next);
+          }} /></label>
+          <label>Verified address<Textarea required rows={3} disabled={side === "ours" && Boolean(setup.legalIssuer)} maxLength={600} value={details[side].address} onChange={event => setDetails({ ...details, [side]: { ...details[side], address: event.target.value } })} /></label>
+        </fieldset>)}
+        <label className="statement-field-full">Description<Textarea aria-label="Description" rows={2} maxLength={500} value={details.description} placeholder={row.description} onChange={event => setDetails({ ...details, description: event.target.value })} /></label>
+        <SelectField label="Changes to invoice details" value={remember ? "remember" : "once"} onChange={value => setRemember(value === "remember")} options={[{ value: "once", label: "Use once" }, { value: "remember", label: "Save for next time" }]} />
+      </fieldset>
+      {needsTaxChoices && <InvoiceGenerationFields value={choices} onChange={setChoices} disabled={busy} />}
+      {contact?.referenceContactId && <fieldset disabled={busy}><ContactReferences key={contact.referenceContactId} id={contact.referenceContactId} canOpen={setup.canDownloadReferences} /></fieldset>}
+      <div className="statement-dialog-footer"><SubmitButton busy={busy}>Generate and save</SubmitButton></div>
     </form>}
     {saved && <><p role="status">{saved.state === "ready" ? `${saved.draft.number} is saved.` : `Document status: ${saved.state}`}</p><div className="statement-dialog-footer">{saved.state === "ready" && <><a href={`/api/statements/created-invoices/${saved.id}/file`} target="_blank" rel="noreferrer">View</a><a href={`/api/statements/created-invoices/${saved.id}/file?download=1`} download>Download</a></>}<Button variant="outline" onClick={() => setEditing(true)}>Edit / history</Button></div></>}
   </StatementModal>;

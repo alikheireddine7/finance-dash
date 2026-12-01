@@ -3,9 +3,9 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { Checkbox } from "@/components/ui/checkbox";
-import { applySavedInvoiceDetails, invoiceCompanyKey, matchingInvoiceAddress, savedInvoiceDetails, type InvoiceAddress, type InvoicePairDetails, type InvoicePairProfile } from "../../../shared/statementInvoices";
+import { applySavedInvoiceDetails, invoiceCompanyKey, matchingInvoiceAddress, savedInvoiceDetails, type InvoiceAddress, type InvoiceCompanyDetails, type InvoicePairDetails, type InvoicePairProfile } from "../../../shared/statementInvoices";
 import { SelectField } from "./StatementUi";
-export type InvoiceSetup = { hasExample: boolean; profiles: InvoicePairProfile[]; profilesTruncated: boolean; addresses: InvoiceAddress[] };
+export type InvoiceSetup = { hasExample: boolean; profiles: InvoicePairProfile[]; profilesTruncated: boolean; addresses: InvoiceAddress[]; legalIssuer: InvoiceCompanyDetails | null; canDownloadReferences: boolean };
 export function matchingInvoiceProfile(setup: InvoiceSetup | null, name: string) { return setup?.profiles.find(p => invoiceCompanyKey(p.details.other.name) === invoiceCompanyKey(name)); }
 export function useInvoiceCompanyDetails(setup: InvoiceSetup | null, initial: InvoicePairDetails) {
   const [value, setValue] = useState(initial);

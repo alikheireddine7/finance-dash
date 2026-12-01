@@ -5,7 +5,7 @@ import { mutation, query, internalMutation, type QueryCtx, type MutationCtx } fr
 import type { Id, Doc } from "./_generated/dataModel";
 import { statementCompany } from "./statementSchema";
 import { normalizeStatementActor, statementAmountDecimal } from "../shared/statements";
-import { invoiceLayout, invoiceSelectionLimit, invoiceText, validateInvoiceDraft, validateInvoiceAi, type InvoiceDraft, invoiceCompanyKey, validateInvoicePair, plainInvoiceParties, invoiceTotals, validateInvoiceGenerationOptions } from "../shared/statementInvoices";
+import { formatInvoiceContactAddress, matchingInvoiceAddress, invoiceLayout, invoiceSelectionLimit, invoiceText, validateInvoiceDraft, validateInvoiceAi, type InvoiceDraft, invoiceCompanyKey, validateInvoicePair, plainInvoiceParties, invoiceTotals, validateInvoiceGenerationOptions } from "../shared/statementInvoices";
 import { paginationOptsValidator } from "convex/server";
 import { defaultInvoiceDesign, expenseInvoiceDesign, allocateExpenseInvoiceDesign, validateInvoiceDesign, invoiceIssuerKey, type InvoiceDesign } from "../shared/statementInvoiceDesign";
 import { statementCompanies } from "../shared/statements";
@@ -21,7 +21,13 @@ async function invoice(ctx: QueryCtx | MutationCtx, a: { serviceToken: string; a
 async function audit(ctx: MutationCtx, actor: string, id: string, action: string) { await ctx.db.insert("statementAudit", { actor, entityType: "invoice", entityId: id, action, details: "", createdAt: new Date().toISOString() }); }
 async function addressesFor(ctx: QueryCtx | MutationCtx, companyId: Doc<"statementInvoiceTemplates">["companyId"],financialAccountId?:string) {
   const rows = (await Promise.all([companyId, "all" as const].map(scope => ctx.db.query("statementAddresses").withIndex("by_companyId", q => q.eq("companyId", scope)).take(500)))).flat();
-  return rows.filter(a=>!a.financialAccountId||a.financialAccountId===financialAccountId).map(a => ({ name: a.name, invoiceName: a.invoiceName, vat: a.vat, description: a.description, aliases: a.aliases, reviewNote: a.reviewNote, address: [a.addressLine1, a.addressLine2, [a.postalCode, a.city].filter(Boolean).join(" "), a.country].filter(Boolean).join("\n") }));
+  return rows.filter(a=>!a.financialAccountId||a.financialAccountId===financialAccountId)
+    .sort((a, b) => Number(Boolean(b.financialAccountId)) - Number(Boolean(a.financialAccountId)))
+    .map(a => ({
+      id: a._id, companyId: a.companyId, name: a.name, invoiceName: a.invoiceName, vat: a.vat, description: a.description, aliases: a.aliases, reviewNote: a.reviewNote,
+      address: formatInvoiceContactAddress(a), addressUpdatedAt: a.addressUpdatedAt ?? a._creationTime, descriptionUpdatedAt: a.descriptionUpdatedAt ?? a._creationTime,
+      version: `${a._id}:${a.addressUpdatedAt ?? 0}:${a.descriptionUpdatedAt ?? 0}`,
+    }));
 }
 async function issuer(ctx: QueryCtx | MutationCtx, companyId: Doc<"statementInvoiceTemplates">["companyId"], name: string) {
   const ours = statementCompanies.find(c => c.id === companyId)!;
@@ -132,7 +138,8 @@ async function selectedTransactions(ctx: QueryCtx | MutationCtx, a: { serviceTok
 export const setup = query({ args: { ...auth, ids: v.array(v.id("statementTransactions")) }, returns: v.string(), handler: async (ctx, a) => {
   const { rows, first, companyId } = await selectedTransactions(ctx, a);
   const profiles = (await ctx.db.query("statementInvoiceProfiles").withIndex("by_company_updated", q => q.eq("companyId", companyId)).order("desc").take(500)).filter(p=>p.financialAccountId===first.financialAccountId);
-  const addresses = (await Promise.all([companyId, "all" as const].map(scope => ctx.db.query("statementAddresses").withIndex("by_companyId", q => q.eq("companyId", scope)).take(500)))).flat().filter(a=>!a.financialAccountId||a.financialAccountId===first.financialAccountId);
+  const member = await access(ctx, a);
+  const addresses = await addressesFor(ctx, companyId, first.financialAccountId);
   const merchants = await ctx.db.query("statementMerchants").withIndex("by_company", q => q.eq("companyId", companyId)).take(500);
   const approvedMerchants = merchants.filter(m => m.approvedJson && m.financialAccountId === first.financialAccountId).map(m => { const p = JSON.parse(m.approvedJson!); return { name: m.name, invoiceName: p.canonicalName, address: p.address, description: p.description, aliases: m.aliases }; });
   const uniqueAddresses = new Map<string, typeof addresses[number]>();
@@ -141,8 +148,18 @@ export const setup = query({ args: { ...auth, ids: v.array(v.id("statementTransa
   const policy = policyRow ? JSON.parse(policyRow.settingsJson) : {};
   const legalIssuer = policy.legalName?.trim() && policy.legalAddress?.trim() ? { name: policy.legalName, address: policy.legalAddress, vat: policy.vat ?? "" } : null;
   const sellerName = first.direction === "out" ? first.counterparty ?? "" : statementCompanies.find(c => c.id === companyId)!.name;
-  const example = await exampleFor(ctx, await access(ctx, a), invoiceIssuerKey(sellerName, companyId, first.direction, await addressesFor(ctx, companyId)));
-  return JSON.stringify({ companyId, legalIssuer, direction: first.direction, hasExample: example?.approved === true, exampleIssuer: example?.issuerName, profiles: profiles.slice(0, 100).map(p => ({ details: JSON.parse(p.detailsJson), revision: p.revision, updatedAt: p.updatedAt })), profilesTruncated: profiles.length > 100, addresses: [...approvedMerchants, ...[...uniqueAddresses.values()].map(a => ({ name: a.name, invoiceName: a.invoiceName, vat: a.vat, description: a.description, aliases: a.aliases, reviewNote: a.reviewNote, address: [a.addressLine1, a.addressLine2, [a.postalCode, a.city].filter(Boolean).join(" "), a.country].filter(Boolean).join("\n") }))], sources: rows.map(r => ({ transactionId: r!._id, description: r!.description, counterparty: r!.counterparty ?? "" })) });
+  const example = await exampleFor(ctx, member, invoiceIssuerKey(sellerName, companyId, first.direction, addresses));
+  const canEditSharedContact = member.manage && statementCompanies.every(company => member.companyIds.includes(company.id));
+  const contacts = [...uniqueAddresses.values()].map(({ id, companyId, ...contact }) => ({
+    ...contact,
+    referenceContactId: member.permissions?.includes("contacts") && (companyId !== "all" || canEditSharedContact) ? id : undefined,
+  }));
+  const matchingProfile = profiles.find(p => p.otherKey === invoiceCompanyKey(first.counterparty ?? ""));
+  const visibleProfiles = profiles.slice(0, 100);
+  if (matchingProfile && !visibleProfiles.includes(matchingProfile)) visibleProfiles.push(matchingProfile);
+  return JSON.stringify({ companyId, legalIssuer, direction: first.direction, hasExample: example?.approved === true, exampleIssuer: example?.issuerName, canDownloadReferences: member.permissions?.includes("download") ?? false,
+    profiles: visibleProfiles.map(p => ({ details: JSON.parse(p.detailsJson), revision: p.revision, updatedAt: p.updatedAt })), profilesTruncated: profiles.length > 100,
+    addresses: [...contacts, ...approvedMerchants], sources: rows.map(r => ({ transactionId: r!._id, description: r!.description, counterparty: r!.counterparty ?? "" })) });
 } });
 export const get = query({ args: { ...auth, id: v.id("statementInvoices"), download: v.optional(v.boolean()) }, returns: v.string(), handler: async (ctx, a) => {
   requirePermission(await access(ctx, a), a.download ? "download" : "documents");
@@ -152,7 +169,7 @@ export const get = query({ args: { ...auth, id: v.id("statementInvoices"), downl
   if (example && !templateUrl) throw new ConvexError("The saved example PDF is missing");
   return JSON.stringify({ ...row, draft: JSON.parse(row.draftJson), sources: JSON.parse(row.sourceJson), layout: JSON.parse(row.plainLayoutJson ?? example!.layoutJson), templateUrl, pdfUrl: row.storageId ? await ctx.storage.getUrl(row.storageId) : null });
 } });
-export const begin = mutation({ args: { ...auth, requestId: v.string(), ids: v.array(v.id("statementTransactions")), draftJson: v.string(), generationOptionsJson: v.optional(v.string()), instructions: v.string(), plainDetailsJson: v.optional(v.string()), remember: v.optional(v.boolean()), profileRevision: v.optional(v.number()), regenerate: v.optional(v.boolean()) }, returns: v.id("statementInvoices"), handler: async (ctx, a) => {
+export const begin = mutation({ args: { ...auth, requestId: v.string(), ids: v.array(v.id("statementTransactions")), draftJson: v.string(), generationOptionsJson: v.optional(v.string()), instructions: v.string(), plainDetailsJson: v.optional(v.string()), remember: v.optional(v.boolean()), profileRevision: v.optional(v.number()), contactVersion: v.optional(v.string()), regenerate: v.optional(v.boolean()) }, returns: v.id("statementInvoices"), handler: async (ctx, a) => {
   const member = await access(ctx, a); requirePermission(member, "generate");
   if (!/^[a-f0-9-]{36}$/i.test(a.requestId) || !a.ids.length || a.ids.length > invoiceSelectionLimit || new Set(a.ids).size !== a.ids.length) throw new ConvexError(`Choose 1–${invoiceSelectionLimit} different transactions`);
   const previous = await ctx.db.query("statementInvoices").withIndex("by_request", q => q.eq("requestId", a.requestId)).unique();
@@ -210,6 +227,7 @@ export const begin = mutation({ args: { ...auth, requestId: v.string(), ids: v.a
   if (documentType === "sales_invoice") layout.paymentDetails = invoiceText(policy.bankDetails ?? "", "bank details", 1000);
   layout.design = JSON.parse(design.designJson); if (!design.brandingAuthorized && layout.design) { delete layout.design.logoPath; delete layout.design.logoDataUrl; delete layout.design.source; }
   if (pair && a.remember) {
+    if (a.contactVersion !== undefined && (matchingInvoiceAddress(addresses, pair.other.name)?.version ?? "") !== a.contactVersion) throw new ConvexError("Address Book details changed. Close this form and open it again before saving");
     const otherKey = invoiceCompanyKey(pair.other.name), old = await ctx.db.query("statementInvoiceProfiles").withIndex("by_company_account_other", q => q.eq("companyId", companyId).eq("financialAccountId", first.financialAccountId).eq("otherKey", otherKey)).unique();
     if ((old?.revision ?? 0) !== a.profileRevision) throw new ConvexError("Saved company details changed. Close this form and open it again before saving");
     const fields = { detailsJson: JSON.stringify(pair), revision: (old?.revision ?? 0) + 1, updatedAt: Date.now(), actor: member.actor };
@@ -224,7 +242,7 @@ export const begin = mutation({ args: { ...auth, requestId: v.string(), ids: v.a
   const sources = rows.map(row => ({ transactionId: row!._id, revision: row!.financialRevision ?? row!.revision, date: row!.date, description: row!.description, amount: statementAmountDecimal(row!.amountMinor, first.currency), counterparty: row!.counterparty ?? "" }));
   const draft = validateInvoiceDraft({ ...input, ...(parties ? { customer: parties.customer, customerAddress: parties.customerAddress, customerVat: parties.customerVat } : {}), currency: first.currency, lines: sources.map(row => ({ transactionId: row.transactionId, description: row.description, amount: row.amount, taxPercent: generationOptions?.taxRate ?? "0" })) });
   if (await ctx.db.query("statementInvoices").withIndex("by_company_number", q => q.eq("companyId", first.companyId!).eq("number", draft.number)).first()) throw new ConvexError(`Invoice number ${draft.number} is already used for this company. Open it in Created invoices, or enter a different number.`);
-  const id = await ctx.db.insert("statementInvoices", { companyId, financialAccountId: first.financialAccountId, businessKey, documentType, predecessorId, templateVersion: design.version ?? 0, plainLayoutJson: JSON.stringify(layout), requestId: a.requestId, pairDetailsJson: JSON.stringify(pair), draftJson: JSON.stringify(draft), sourceJson: JSON.stringify(sources), instructions: invoiceText([pair?.description, a.instructions].filter(Boolean).join("\n"), "instructions", 2501), state: "failed", leaseUntil: 0, revision: 1, createdAt: Date.now(), updatedAt: Date.now(), actor: member.actor, number: draft.number });
+  const id = await ctx.db.insert("statementInvoices", { companyId, financialAccountId: first.financialAccountId, businessKey, documentType, predecessorId, templateVersion: design.version ?? 0, plainLayoutJson: JSON.stringify(layout), requestId: a.requestId, pairDetailsJson: JSON.stringify(pair), draftJson: JSON.stringify(draft), sourceJson: JSON.stringify(sources), instructions: invoiceText([a.instructions, pair?.description].filter(Boolean).join("\n"), "instructions", 2501), state: "failed", leaseUntil: 0, revision: 1, createdAt: Date.now(), updatedAt: Date.now(), actor: member.actor, number: draft.number });
   await indexInvoice(ctx, id);
   await audit(ctx, member.actor, id, "supporting_document_created"); return id;
 } });

@@ -154,13 +154,13 @@ test("MZS Bouw shows its Rompslomp connection inside transactions",async({page})
 test("customer invoice waits for explicit tax and date choices before generation", async ({ page }) => {
   const requests: Array<Record<string, unknown>> = [];
   page.on("request", request => {
-    if (request.url().endsWith("/created-invoices/one-click") && request.method() === "POST") requests.push(request.postDataJSON());
+    if (request.url().endsWith("/created-invoices") && request.method() === "POST") requests.push(request.postDataJSON());
   });
   await page.goto("/statements?company=amg-holding&search=Synthetic%20hosting%204");
   await page.getByRole("button", { name: "AI Invoice", exact: true }).first().click();
   await expect(page.getByRole("heading", { name: "Choose invoice options" })).toBeVisible();
   expect(requests).toHaveLength(0);
-  await page.getByRole("button", { name: "Continue to generation" }).click();
+  await page.getByRole("button", { name: "Generate and save" }).click();
   await expect(page.getByText("Choose the tax treatment before generation", { exact: true })).toBeVisible();
   expect(requests).toHaveLength(0);
   await page.getByLabel("Tax treatment", { exact: true }).click();
@@ -168,7 +168,7 @@ test("customer invoice waits for explicit tax and date choices before generation
   await page.getByLabel("Invoice date", { exact: true }).click();
   await page.getByRole("option", { name: "Transaction date", exact: true }).click();
   await page.screenshot({ path: "output/playwright/invoice-generation-options.png" });
-  await page.getByRole("button", { name: "Continue to generation" }).click();
+  await page.getByRole("button", { name: "Generate and save" }).click();
   await expect(page.getByRole("heading", { name: "Document saved" })).toBeVisible({ timeout: 30000 });
   expect(requests).toHaveLength(1);
   expect(requests[0].generationOptions).toMatchObject({ taxTreatment: "reverse_charge", taxRate: "0", datePolicy: "transaction" });
@@ -234,7 +234,7 @@ test("nine workspaces, account filtering, sorting and responsive layouts", async
     ).toBeTruthy();
   }
 });
-test("one click creates a saved internal document and repeated requests reuse it", async ({
+test("review creates a saved internal document and reopening reuses it", async ({
   page,
 }) => {
   await page.goto("/statements?company=artec&search=Synthetic%20hosting%2015&status=all");
@@ -247,6 +247,7 @@ test("one click creates a saved internal document and repeated requests reuse it
     .getByRole("button", { name: "AI Invoice", exact: true })
     .first()
     .click();
+  await page.getByRole("button", { name: "Generate and save", exact: true }).click();
   await expect(
     page.getByRole("heading", { name: "Document saved" }),
   ).toBeVisible({ timeout: 30000 });
@@ -305,13 +306,12 @@ test("missing company facts use one compact correction form", async ({
   await page.getByRole("option", { name: "Reverse charge", exact: true }).click();
   await page.getByLabel("Invoice date", { exact: true }).click();
   await page.getByRole("option", { name: "Transaction date", exact: true }).click();
-  await page.getByRole("button", { name: "Continue to generation" }).click();
   await expect(page.getByRole("group", { name: "Legal issuer" })).toBeVisible();
   await expect(page.getByRole("group", { name: "Counterparty" })).toBeVisible();
   await expect(
     page.getByRole("button", { name: "Generate and save", exact: true }),
   ).toBeVisible();
-  await expect(page.getByRole("checkbox")).toHaveCount(0);
+  await expect(page.getByRole("group", { name: "Counterparty" }).getByLabel("Verified address")).toHaveValue("");
 });
 test("library filters and account settings are available", async ({ page }) => {
   await page.goto("/statements?view=documents");
@@ -448,6 +448,7 @@ test("regeneration saves a new version while preserving the original PDF", async
     .getByRole("button", { name: "AI Invoice", exact: true })
     .first()
     .click();
+  await page.getByRole("button", { name: "Generate and save", exact: true }).click();
   await expect(
     page.getByRole("heading", { name: "Document saved" }),
   ).toBeVisible();

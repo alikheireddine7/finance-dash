@@ -1,3 +1,5 @@
+import { statementPartnerPath } from "../shared/statementPartnerReview";
+import { handleStatementPartnerReview } from "./statementPartnerReview";
 import { handleStatementAutomaticGeneration } from "./statementInvoices";
 import { fetchAppShell } from "./appShell";
 import { ConvexHttpClient } from "convex/browser";
@@ -36,6 +38,20 @@ export async function routeStatementSurface(request: Request, env: WorkerEnv): P
   const capture = await routeReceiptCapture(request, env);
   if (capture) return capture;
   const url = new URL(request.url);
+  const partnerReview = await handleStatementPartnerReview(request, env);
+  if (partnerReview) return partnerReview;
+  if (url.pathname === statementPartnerPath || url.pathname === `${statementPartnerPath}/`) {
+    if (!["GET", "HEAD"].includes(request.method)) return json({ message: "Method not allowed" }, 405);
+    const response = await fetchAppShell(env.ASSETS, request, "statements");
+    const headers = new Headers(response.headers);
+    headers.set("Cache-Control", "no-store");
+    headers.set("Referrer-Policy", "no-referrer");
+    headers.set("X-Robots-Tag", "noindex, nofollow");
+    headers.set("X-Frame-Options", "DENY");
+    return new Response(response.body, { status: response.status, headers });
+  }
+  if (url.hostname === statementsHostname && ["GET", "HEAD"].includes(request.method)
+    && /^\/assets\/[a-zA-Z0-9_.-]+-[-_a-zA-Z0-9]{8,}\.(?:js|css|woff2?)$/.test(url.pathname)) return env.ASSETS.fetch(request);
   if (/^\/statement-icons\/statement-ledger(?:-(?:32|180|192|512|maskable-512))?-v1\.(svg|png)$/.test(url.pathname) || url.pathname === "/statement.webmanifest") {
     if (!["GET", "HEAD"].includes(request.method)) return json({ message: "Method not allowed" }, 405);
     const response = await env.ASSETS.fetch(request);

@@ -479,3 +479,14 @@
  .statement-contact-filters { padding: 12px; gap: 8px; }
  .statement-contact-filters > label:first-child { flex-basis: 100%; }
 }
+
+.statement-partner-content { width: min(100%, 1440px); margin-inline: auto; }
+.statement-partner-controls { display: flex; align-items: flex-end; flex-wrap: wrap; gap: 12px; padding: 14px; }
+.statement-partner-controls > label { display: grid; gap: 5px; min-width: 126px; }
+.statement-partner-controls > form { flex: 1 0 210px; flex-wrap: nowrap; }
+.statement-partner-controls > form input { min-width: 0; }
+.statement-partner-table { min-width: 820px; }
+.statement-partner-companies { margin-block: 14px; }
+.statement-partner-files { display: grid; gap: 8px; padding: 0; margin: 12px 0; list-style: none; }
+.statement-partner-files li { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 8px; align-items: center; }
+.statement-partner-files li span { overflow-wrap: anywhere; }

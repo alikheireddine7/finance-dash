@@ -86,6 +86,10 @@ export function fullStatementManagement(
   );
 }
 
+export function isStatementOwner(member: Doc<"statementMembers">) {
+  return member.actor === "Ali" && fullStatementManagement(member);
+}
+
 export function canManageStatementAddressOverview(member: Doc<"statementMembers">) {
-  return member.actor === "Ali" && fullStatementManagement(member) && Boolean(member.permissions?.includes("contacts"));
+  return isStatementOwner(member) && Boolean(member.permissions?.includes("contacts"));
 }

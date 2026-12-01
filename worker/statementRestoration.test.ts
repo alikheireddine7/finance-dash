@@ -19,6 +19,7 @@ const modules = {
   "../convex/statementAutomation.ts": () =>
     import("../convex/statementAutomation"),
   "../convex/_generated/server.ts": () => import("../convex/_generated/server"),
+  "../convex/statementPartnerReview.ts": () => import("../convex/statementPartnerReview"),
   "../convex/statements.ts": () => import("../convex/statements"),
   "../convex/statementInvoices.ts": () => import("../convex/statementInvoices"),
   "../convex/statementIntelligence.ts": () =>
@@ -1308,4 +1309,37 @@ test("explicit access and numbering configuration supports dry runs and never re
     }),
     /decreased/,
   );
+});
+
+test("partner sharing requires the owner, excludes hidden transactions, and rejects revoked and expired links", async () => {
+  const { t, ids } = await fixture();
+  const args = { ...auth, tokenHash: "a".repeat(64), label: "Bookkeeping partner", companyIds: ["lovemedo"] as const };
+  const other = { ...auth, actor: "Ali M" };
+  assert.equal((await t.query(api.statements.bootstrap, auth)).canManagePartnerLinks, true);
+  assert.equal((await t.query(api.statements.bootstrap, other)).canManagePartnerLinks, false);
+  await assert.rejects(t.mutation(api.statementPartnerReview.createLink, { ...args, ...other, companyIds: [...args.companyIds] }), /Owner access/);
+  await assert.rejects(t.query(api.statementPartnerReview.links, other), /Owner access/);
+  const record = await t.mutation(api.statementPartnerReview.createLink, { ...args, companyIds: [...args.companyIds] });
+  assert.equal(record.expiresAt - record.createdAt, 30 * 86_400_000);
+  const guest = { serviceToken: auth.serviceToken, tokenHash: args.tokenHash };
+  assert.deepEqual((await t.query(api.statementPartnerReview.open, guest)).companies.map(c => c.id), args.companyIds);
+  assert.equal("tokenHash" in (await t.query(api.statementPartnerReview.links, auth)).items[0], false);
+  await t.mutation(api.statements.transactionActions, { ...auth, ids: [ids[0]], action: "hide" });
+  const list = await t.query(api.statementPartnerReview.scan, { ...guest, companyId: "lovemedo", search: "", pending: false, invoices: false });
+  assert.deepEqual(new Set(list.rows.map(row => row.id)), new Set(ids.slice(1)));
+  await assert.rejects(t.query(api.statementPartnerReview.files, { ...guest, transactionId: ids[0] }), /not found/);
+  await assert.rejects(t.query(api.statementPartnerReview.scan, { ...guest, companyId: "artec", search: "", pending: false, invoices: false }), /Company access/);
+  await assert.rejects(t.mutation(api.statementPartnerReview.revokeLink, { ...other, id: record.id }), /Owner access/);
+  await t.run(async ctx => { await ctx.db.patch(record.id, { expiresAt: Date.now() - 1 }); });
+  await assert.rejects(t.query(api.statementPartnerReview.open, guest), /expired/);
+  await t.run(async ctx => { await ctx.db.patch(record.id, { expiresAt: Date.now() + 3000 }); });
+  const inProgress = { ...guest, id: ids[1], revision: 1, contentHash: "synthetic-partner-file", complete: true };
+  assert.ok("uploadUrl" in await t.mutation(api.statementPartnerReview.prepareAttachment, inProgress));
+  const bytes = new Blob(["%PDF-test"], { type: "application/pdf" });
+  const storageId = await t.run(async ctx => ctx.storage.store(bytes));
+  await t.mutation(api.statementPartnerReview.revokeLink, { ...auth, id: record.id });
+  await assert.rejects(t.query(api.statementPartnerReview.open, guest), /revoked/);
+  const cancelled = await t.mutation(api.statementPartnerReview.attach, { ...inProgress, storageId, fileName: "test.pdf", contentType: "application/pdf", size: bytes.size });
+  assert.ok("error" in cancelled && cancelled.error.includes("revoked"));
+  assert.equal(await t.run(async ctx => ctx.storage.getUrl(storageId)), null);
 });

@@ -1,3 +1,5 @@
+import { attachmentContentType, fileName, maximumFileBytes, readUpload, saveFileAt, statementHash } from "./statementFileUpload";
+import { handleStatementPartnerLinks } from "./statementPartnerReview";
 import { ConvexHttpClient } from "convex/browser";
 import type { FunctionReturnType } from "convex/server";
 import PostalMime from "postal-mime";
@@ -6,14 +8,14 @@ import type { Id } from "../convex/_generated/dataModel";
 import type { DashboardSession } from "../shared/types";
 import { isStatementCompany, statementContext, statementWorkspaces, normalizeStatementActor, parseStatementCardLabels, parseStatementCsv, statementSortKeys, statementQueueStatus, statementCurrencyScale, validateStatementInput,
   type StatementActor, type StatementCompanyId, type StatementCsvMapping, type StatementTransactionInput } from "../shared/statements";
-import { readBoundedResponseJson } from "../shared/boundedHttp";
 import { boundedBytes, secureHeaderMatches } from "./documentIntake";
 import { assignStatementDocumentCompany, extractStatementDetails, StatementAiError } from "./statementExtraction";
 import { extractStatementText, StatementOcrError } from "./statementOcr";
 
+export { statementHash } from "./statementFileUpload";
+
 export type StatementEnv = Pick<WorkerEnv, "CONVEX_URL" | "CONVEX_SERVICE_TOKEN" | "OPENROUTER_API_KEY" | "BROWSER">;
 export const statementInbox = "statements@finance.thatcanadian.dev";
-const maximumFileBytes = 15 * 1024 * 1024;
 const maximumEmailBytes = 25 * 1024 * 1024;
 const client = (env: StatementEnv) => new ConvexHttpClient(env.CONVEX_URL);
 const auth = (env: StatementEnv, actor: StatementActor) => ({ serviceToken: env.CONVEX_SERVICE_TOKEN, actor });
@@ -30,8 +32,6 @@ function company(value: unknown): StatementCompanyId | undefined {
   if (!isStatementCompany(value)) throw new Error("Choose an included company");
   return value;
 }
-const fileName = (value: string) => value.replace(/[\x00-\x1f/\\]/g, "_").slice(0, 240) || "document.pdf";
-export async function statementHash(bytes: Uint8Array<ArrayBuffer>): Promise<string> { return [...new Uint8Array(await crypto.subtle.digest("SHA-256", bytes))].map(byte => byte.toString(16).padStart(2, "0")).join(""); }
 function inputFields(raw: unknown): StatementTransactionInput {
   const row = object(raw), fields: StatementTransactionInput = { date: string(row.date, 20), description: string(row.description, 1024), amount: string(row.amount, 40), currency: string(row.currency, 8), source: string(row.source, 100), direction: row.direction === "in" ? "in" : row.direction === "out" ? "out" : (() => { throw new Error("Choose money in or money out"); })() };
   const companyId = company(row.companyId); if (companyId) fields.companyId = companyId;
@@ -51,45 +51,15 @@ function defaults(values: Record<string, unknown>): Partial<StatementTransaction
   return { ...context, ...(selected ? { companyId: selected } : {}), ...(typeof values.financialAccountId === "string" && values.financialAccountId ? { financialAccountId: values.financialAccountId } : {}), ...(typeof values.source === "string" && values.source.trim() ? { source: string(values.source, 100) } : {}),
     ...(typeof values.account === "string" && values.account.trim() ? { account: string(values.account, 512) } : {}), ...(typeof values.currency === "string" && values.currency.trim() ? { currency: string(values.currency, 8) } : {}) };
 }
-async function readUpload(request: Request, acceptedFiles: string) {
-  const contentType = request.headers.get("Content-Type") ?? "";
-  if (!contentType.startsWith("multipart/form-data;")) throw new Error("Upload the file using multipart/form-data");
-  const bytes = await boundedBytes(request.body, maximumFileBytes + 64 * 1024);
-  const form = await new Response(bytes, { headers: { "Content-Type": contentType } }).formData();
-  const selected = form.get("file");
-  if (!selected || typeof selected === "string" || selected.size === 0 || selected.size > maximumFileBytes) throw new Error(`Choose ${acceptedFiles} no larger than 15 MB`);
-  const values: Record<string, unknown> = {};
-  for (const [key, value] of form.entries()) if (key !== "file" && typeof value === "string") values[key] = value;
-  return { bytes: new Uint8Array(await selected.arrayBuffer()), name: fileName(selected.name), values };
-}
 async function upload(request: Request) {
   const file = await readUpload(request, "a PDF or CSV");
   const pdf = new TextDecoder("ascii").decode(file.bytes.subarray(0, 5)) === "%PDF-";
   if (!pdf && (!/\.csv$/i.test(file.name) || file.bytes.includes(0))) throw new Error("Choose a valid PDF or UTF-8 CSV file");
   return { ...file, type: pdf ? "application/pdf" as const : "text/csv" as const };
 }
-function attachmentContentType(bytes: Uint8Array): string {
-  const header = new TextDecoder("ascii").decode(bytes.subarray(0, 32));
-  if (header.startsWith("%PDF-")) return "application/pdf";
-  if (bytes.subarray(0, 8).join() === "137,80,78,71,13,10,26,10") return "image/png";
-  if (bytes.subarray(0, 3).join() === "255,216,255") return "image/jpeg";
-  if (header.startsWith("RIFF") && header.slice(8, 12) === "WEBP") return "image/webp";
-  if (header.slice(4, 8) === "ftyp") {
-    if (["heic", "heix", "hevc", "hevx"].includes(header.slice(8, 12))) return "image/heic";
-    if (["mif1", "msf1"].includes(header.slice(8, 12))) return "image/heif";
-  }
-  throw new Error("Choose a valid PDF, JPEG, PNG, WebP or HEIC/HEIF file");
-}
 async function saveFile(env: StatementEnv, bytes: Uint8Array<ArrayBuffer>, contentType: string): Promise<Id<"_storage">> {
   const uploadUrl = await client(env).mutation(api.statements.generateUploadUrl, service(env));
   return saveFileAt(uploadUrl, bytes, contentType);
-}
-async function saveFileAt(uploadUrl: string, bytes: Uint8Array<ArrayBuffer>, contentType: string): Promise<Id<"_storage">> {
-  const response = await fetch(uploadUrl, { method: "POST", headers: { "Content-Type": contentType }, body: new Blob([bytes]), signal: AbortSignal.timeout(30_000) });
-  if (!response.ok) { await response.body?.cancel(); throw new Error("The original file could not be saved"); }
-  const result = await readBoundedResponseJson<{ storageId?: string }>(response, "Statement storage", 4096);
-  if (!result.storageId) throw new Error("File storage returned no identifier");
-  return result.storageId as Id<"_storage">;
 }
 export async function ingestPdf(env: StatementEnv, input: { bytes: Uint8Array<ArrayBuffer>; name: string; origin: "file" | "email"; actor?: StatementActor; companyId?: StatementCompanyId; financialAccountId?: string;
   sender?: string; subject?: string; messageId?: string; receivedAt?: string; emailRawStorageId?: Id<"_storage">; quarantined: boolean; sourceContext?: string; senderKnown?: boolean }) {
@@ -116,6 +86,7 @@ export async function handleStatementApi(request: Request, env: StatementEnv, se
     if (route === "/designs" && request.method === "POST") { const input = await body(request), companyId = company(input.companyId); if (!companyId) throw new Error("Choose a company"); return json(await convex.mutation(api.statementDesigns.save, { ...credentials, companyId, style: string(input.style,100), accent: string(input.accent,7), locked: input.locked === true, expectedVersion: Number(input.expectedVersion), brandingAuthorized: input.brandingAuthorized === true,logoDataUrl:typeof input.logoDataUrl==="string"?string(input.logoDataUrl,180000):undefined })); }
     if (route === "/library" && request.method === "GET") return json(JSON.parse(await convex.query(api.statementLibrary.page, { ...credentials, source: url.searchParams.get("source") === "generated" ? "generated" : "uploaded", cursor: url.searchParams.get("cursor") || undefined })));
     if (route === "/library/actions" && request.method === "POST") { const input = await body(request); return json(JSON.parse(await convex.mutation(api.statementLibrary.action, { ...credentials, source: input.source as "generated"|"uploaded", ids: input.ids as string[], action: input.action as "cancel"|"not_downloaded"|"downloaded" }))); }
+    if (route === "/partner-links" || route.startsWith("/partner-links/")) return handleStatementPartnerLinks(request, convex, credentials);
     if (route === "/workspace/settings" && request.method === "GET") return json(JSON.parse(await convex.query(api.statementWorkspace.settings, credentials)));
     if (route === "/workspace/policy" && request.method === "POST") { const input = await body(request); const companyId = company(input.companyId); if (!companyId) throw new Error("Choose a legal company"); return json(await convex.mutation(api.statementWorkspace.savePolicy, { ...credentials, companyId, financialAccountId: typeof input.financialAccountId === "string" && input.financialAccountId ? input.financialAccountId : undefined, settingsJson: JSON.stringify(input.settings), revision: Number(input.revision) })); }
     if (route === "/workspace/account" && request.method === "POST") { const input = await body(request); const companyId = company(input.companyId); if (!companyId) throw new Error("Choose a legal company"); return json(await convex.mutation(api.statementWorkspace.saveAccount, { ...credentials, companyId, key: string(input.key,80), name: string(input.name,100), provider: string(input.provider,100), notes: string(input.notes ?? "",2000), historical: input.historical === true, verified: input.verified === true })); }

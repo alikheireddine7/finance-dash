@@ -36,3 +36,17 @@ test("sessions are host bound and static OCR assets carry no private access", as
   const asset = await routeStatementSurface(new Request("https://finance.thatcanadian.dev/statement-ocr-assets/pdf.min.mjs"), env);
   assert.equal(asset?.status, 200); assert.equal(asset?.headers.get("Access-Control-Allow-Origin"), "*");
 });
+
+test("only the partner review shell and static bundles open publicly on the statements host", async () => {
+  const host = "https://statements.thatcanadian.dev";
+  const publicPage = await routeStatementSurface(new Request(`${host}/statements/partner`), env);
+  assert.equal(publicPage?.status, 200);
+  assert.equal(await publicPage?.text(), "/statements");
+  assert.equal(publicPage?.headers.get("Referrer-Policy"), "no-referrer");
+  assert.equal(publicPage?.headers.get("Cache-Control"), "no-store");
+  assert.equal((await routeStatementSurface(new Request(`${host}/assets/StatementPartnerReview-abCde12_.js`), env))?.status, 200);
+  assert.equal((await routeStatementSurface(new Request(`${host}/statements/partner-settings`), env))?.status, 303);
+  assert.equal((await routeStatementSurface(new Request(`${host}/api/statements/partner`), env))?.status, 401);
+  const privateApi = await routeStatementSurface(new Request(`${host}/api/statements/bootstrap`, { headers: { Authorization: `Bearer ${"a".repeat(64)}` } }), env);
+  assert.equal(privateApi?.status, 401);
+});

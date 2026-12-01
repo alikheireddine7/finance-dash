@@ -462,3 +462,103 @@ test("Owner All Addresses edits both sections and downloads separate filtered CS
   const saved = await (await page.request.get("/api/statements/address-book")).json();
   expect(saved.find((row: { name: string }) => row.name === "Mosaic Meeting Rooms")).toMatchObject({ companyId: "amg-holding", addressLine1: "3 Counterparty Example Lane" });
 });
+
+test("Partner Review opens without a session and limits transactions, attachments and downloads to shared companies", async ({ page, browser }, testInfo) => {
+  test.setTimeout(75_000);
+  await page.goto("/statements?company=amg-holding&view=partner-links");
+  await page.getByRole("button", { name: "Create link", exact: true }).click();
+  const editor = page.getByRole("dialog", { name: "Create partner review link", exact: true });
+  const label = "Demo bookkeeping partner";
+  await editor.getByLabel("Link name").fill(label);
+  await expect(editor.getByRole("button", { name: "Create link", exact: true })).toBeDisabled();
+  await editor.getByRole("checkbox", { name: "AMG Holding", exact: true }).check();
+  await editor.getByRole("checkbox", { name: "Inch Engineering", exact: true }).check();
+  await editor.getByRole("button", { name: "Create link", exact: true }).click();
+  const share = page.getByRole("dialog", { name: "Share partner link", exact: true });
+  const link = new URL(await share.getByLabel("Partner review URL").inputValue());
+  expect(link.pathname).toBe("/statements/partner");
+  expect(link.search).toBe("");
+  expect(link.hash).toMatch(/^#[a-f0-9]{64}$/);
+  await share.getByRole("button", { name: "Done", exact: true }).click();
+  const headers = { Origin: link.origin };
+  const create = await page.request.post("/api/statements/transactions", { headers, data: {
+    requestId: "partner-review-demo", rows: [
+      { companyId: "amg-holding", description: "Partner receipt demo", direction: "out" },
+      { companyId: "amg-holding", description: "Partner generated demo", direction: "in", counterparty: "Cedar Bay Ventures" },
+      { companyId: "artec", description: "Unshared receipt demo", direction: "out" },
+      { companyId: "inch-engineering", description: "Second company demo", direction: "out" },
+    ].map((row, index) => ({ ...row, date: `2026-09-0${index + 1}`, source: "Partner test", counterparty: row.counterparty ?? "Synthetic Harbor Studio", amount: "100", currency: "EUR" })),
+  }});
+  expect(create.ok()).toBe(true);
+  const [receiptId, generatedId, unsharedId] = await create.json() as string[];
+  const generated = await page.request.post("/api/statements/created-invoices/one-click", { headers, data: {
+    ids: [generatedId], requestId: "f4e215e0-8b52-4c87-9a9a-ad1514db06f3",
+    generationOptions: { taxTreatment: "vat", taxRate: "21", taxNote: "", datePolicy: "generation" },
+  }});
+  expect(generated.ok()).toBe(true);
+  expect((await generated.json()).state).toBe("ready");
+  const sample = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLbtAAAAABJRU5ErkJggg==", "base64");
+  const file = { name: "partner-receipt.png", mimeType: "image/png", buffer: sample };
+  const unshared = await page.request.post(`/api/statements/transactions/${unsharedId}/attachments`, { headers, multipart: { revision: "1", file } });
+  expect(unshared.ok()).toBe(true);
+  const unsharedFile = (await unshared.json()).id;
+
+  const context = await browser.newContext({ acceptDownloads: true });
+  try {
+    await context.route("**/*", route => new URL(route.request().url()).origin === link.origin ? route.continue() : route.abort());
+    const guest = await context.newPage();
+    expect(await context.cookies()).toEqual([]);
+    await guest.goto(link.href);
+    await expect(guest.getByRole("heading", { name: "Partner Review", exact: true })).toBeVisible();
+    await expect(guest.getByRole("button", { name: "AI Invoice", exact: true })).toHaveCount(0);
+    await guest.getByRole("combobox", { name: "Company", exact: true }).click();
+    await expect(guest.getByRole("option", { name: "Artec", exact: true })).toHaveCount(0);
+    await guest.getByRole("option", { name: "Inch Engineering", exact: true }).click();
+    await expect(guest.getByText("Second company demo", { exact: true })).toBeVisible();
+    await guest.getByRole("combobox", { name: "Company", exact: true }).click();
+    await guest.getByRole("option", { name: "AMG Holding", exact: true }).click();
+    const search = guest.getByRole("searchbox", { name: "Search transactions", exact: true });
+    await search.fill("Partner receipt demo");
+    await guest.getByRole("button", { name: "Search", exact: true }).click();
+    const row = guest.getByRole("row").filter({ hasText: "Partner receipt demo" });
+    await row.getByRole("button", { name: "Attach file", exact: true }).click();
+    const attach = guest.getByRole("dialog", { name: "Attach file", exact: true });
+    await attach.getByLabel("Invoice file", { exact: true }).setInputFiles(file);
+    await attach.getByRole("checkbox", { name: "This file covers the full transaction amount", exact: true }).check();
+    await attach.getByRole("button", { name: "Attach file", exact: true }).click();
+    await expect(guest.getByText("File attached. Transaction completed.", { exact: true })).toBeVisible();
+    await expect(row).toHaveCount(0);
+    await guest.getByRole("button", { name: "Invoices", exact: true }).click();
+    await row.getByRole("button", { name: "Download invoices", exact: true }).click();
+    const dialog = guest.getByRole("dialog", { name: "Download invoices", exact: true });
+    const [receipt] = await Promise.all([guest.waitForEvent("download"), dialog.getByRole("button", { name: "Download partner-receipt.png", exact: true }).click()]);
+    expect(receipt.suggestedFilename()).toBe("partner-receipt.png");
+    await receipt.saveAs(testInfo.outputPath(receipt.suggestedFilename()));
+    expect(await readFile(testInfo.outputPath(receipt.suggestedFilename()))).toEqual(sample);
+    await dialog.getByRole("button", { name: "Done", exact: true }).click();
+    await search.fill("Partner generated demo");
+    await guest.getByRole("button", { name: "Search", exact: true }).click();
+    const generatedRow = guest.getByRole("row").filter({ hasText: "Partner generated demo" });
+    await expect(generatedRow).toBeVisible();
+    await generatedRow.getByRole("button", { name: "Download invoices", exact: true }).click();
+    const [pdf] = await Promise.all([guest.waitForEvent("download"), dialog.getByRole("button", { name: /^Download Invoice .*\.pdf$/ }).click()]);
+    expect((await readFile((await pdf.path())!)).subarray(0, 5).toString()).toBe("%PDF-");
+
+    const endpoint = `${link.origin}/api/statements/partner`;
+    const bearer = { ...headers, Authorization: `Bearer ${link.hash.slice(1)}` };
+    expect((await guest.request.get(`${endpoint}/transactions?companyId=artec`, { headers: bearer })).status()).toBe(403);
+    expect((await guest.request.get(`${endpoint}/transactions/${unsharedId}/files/document/${unsharedFile}`, { headers: bearer })).status()).toBe(404);
+    expect((await guest.request.get(`${endpoint}/transactions/${receiptId}/files/document/${unsharedFile}`, { headers: bearer })).status()).toBe(404);
+    expect((await guest.request.post(`${endpoint}/transactions/${unsharedId}/attachments`, { headers: bearer, multipart: { revision: "2", file } })).status()).toBe(404);
+    expect((await guest.request.post(`${endpoint}/transactions/${unsharedId}/attachments`, { headers: { ...bearer, Origin: "https://example.test" }, multipart: { revision: "2", file } })).status()).toBe(403);
+    expect((await guest.request.get(endpoint)).status()).toBe(401);
+    const ownerRows = await page.request.get("/api/statements/transactions?companyId=amg-holding&status=completed&search=Partner%20receipt%20demo");
+    expect((await ownerRows.json()).transactions).toMatchObject([{ _id: receiptId, status: "completed", completedBy: expect.stringContaining(label) }]);
+    await page.getByRole("row").filter({ hasText: label }).getByRole("button", { name: "Revoke link", exact: true }).click();
+    await page.getByRole("dialog", { name: "Revoke partner link", exact: true }).getByRole("button", { name: "Revoke link", exact: true }).click();
+    await expect(page.getByRole("row").filter({ hasText: label })).toContainText("Revoked");
+    await guest.reload();
+    await expect(guest.getByRole("alert")).toContainText("invalid, expired, or revoked");
+    await expect(guest.getByRole("combobox", { name: "Company", exact: true })).toHaveCount(0);
+  } finally { await context.close(); }
+});

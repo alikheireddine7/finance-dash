@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
+import { readFile, readdir } from "node:fs/promises";
 import path from "node:path";
 import { after, before, test } from "node:test";
 import { build } from "esbuild";
@@ -101,4 +101,15 @@ test("signed-out and unauthorized users cannot open the private Statements works
   assert.equal(signedOut.status, 303);
   assert.equal(signedOut.headers.get("Location"), "/login?returnTo=%2F");
   assert.equal((await fetchRoute(statements, "/", "GET", "amin")).status, 403);
+});
+
+test("signed-out Partner Review links serve the guest shell and compiled assets", async () => {
+  await assertApp(statements, ["/statements/partner", "/statements/partner/"], "statements.html");
+  const bundles = await readdir(path.join(config.assets.directory, "assets"));
+  const guest = bundles.find(file => /^StatementPartnerReview-.*\.js$/.test(file));
+  assert.ok(guest, "Build the lazy Partner Review bundle");
+  const response = await fetchRoute(statements, `/assets/${guest}`);
+  assert.equal(response.status, 200);
+  assert.match(response.headers.get("Content-Type") ?? "", /javascript/);
+  assert.equal((await fetchRoute(statements, "/api/statements/partner")).status, 401);
 });

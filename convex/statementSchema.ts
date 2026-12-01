@@ -60,6 +60,10 @@ export const statementTables = {
   }).index("by_companyId", ["companyId"]).index("by_active_and_nextDueAt", ["active", "nextDueAt"]),
   statementConfiguration: defineTable({ key: v.string(), initializedAt: v.string() }).index("by_key", ["key"]),
   statementMembers: defineTable({ actor: statementActor, companyIds: v.array(statementCompany), manage: v.boolean(), accountIds: v.optional(v.array(v.string())), permissions: v.optional(v.array(v.string())) }).index("by_actor", ["actor"]),
+  statementPartnerLinks: defineTable({
+    tokenHash: v.string(), label: v.string(), companyIds: v.array(statementCompany), owner: statementActor,
+    createdAt: v.number(), expiresAt: v.number(), revokedAt: v.optional(v.number()),
+  }).index("by_tokenHash", ["tokenHash"]).index("by_owner", ["owner"]),
   statementCards: defineTable(statementCardFields).index("by_companyId", ["companyId"]).index("by_lastFour", ["lastFour"]),
   statementTransactions: defineTable(statementTransactionFields).index("by_financialAccountId_and_date", ["financialAccountId", "date"]).index("by_companyId_and_date", ["companyId", "date"]).index("by_scope_and_counterparty_and_date", ["companyId", "financialAccountId", "deletedAt", "counterparty", "date"]).index("by_date", ["date"]).index("by_identity", ["identity"]).index("by_intakeKey", ["intakeKey"]).index("by_candidateKey", ["candidateKey"]),
   statementImports: defineTable(statementImportFields).index("by_contentHash", ["contentHash"]).index("by_status", ["status"]).index("by_companyId", ["companyId"]),

@@ -1,3 +1,4 @@
+import { handleStatementPartnerReview } from "../worker/statementPartnerReview";
 import http from "node:http";
 import { AsyncResource } from "node:async_hooks";
 import { convexTest } from "convex-test";
@@ -37,6 +38,7 @@ const modules = {
   "../convex/statementAutomation.ts": () =>
     import("../convex/statementAutomation"),
   "../convex/_generated/server.ts": () => import("../convex/_generated/server"),
+  "../convex/statementPartnerReview.ts": () => import("../convex/statementPartnerReview"),
   "../convex/statements.ts": () => import("../convex/statements"),
   "../convex/statementInvoices.ts": () => import("../convex/statementInvoices"),
   "../convex/statementWorkspace.ts": () =>
@@ -324,7 +326,8 @@ const server = http.createServer(async (req, res) => {
         ? { body: new Uint8Array(data) }
         : {}),
     });
-    let response = await handleStatementInvoices(
+    let response = await handleStatementPartnerReview(request, env);
+    response ??= await handleStatementInvoices(
       request,
       env,
       { username: "Ali", role: "administrator" },

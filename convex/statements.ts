@@ -2,7 +2,7 @@ import { statementProcessingLeaseMs } from "../shared/statementProcessing";
 import { statementActionPermissions, statementCardLabel, statementQueueStatus } from "../shared/statements";
 import { applyStatementRules } from "./statementAutomation";
 import { enqueueMerchant } from "./statementIntelligence";
-import { statementMember, requireScope, canReadScope, requirePermission, validateAccount, canManageStatementAddressOverview } from "./statementAccess";
+import { statementMember, requireScope, canReadScope, requirePermission, validateAccount, canManageStatementAddressOverview, isStatementOwner } from "./statementAccess";
 import { completeLinkedStatement, statementCompletion, statementCompletionFields } from "./statementCompletion";
 import { ConvexError, v } from "convex/values";
 import { query, mutation, internalMutation, internalQuery, type QueryCtx, type MutationCtx } from "./_generated/server";
@@ -46,11 +46,19 @@ function validateRow(row: StatementRow): StatementRow {
 const recordId = v.id("statementTransactions");
 const documentId = v.id("statementDocuments");
 
-async function transactionForAttachment(ctx: MutationCtx, args: { serviceToken: string; actor: string; id: Id<"statementTransactions"> }) {
+type AttachmentAccess = { actor: string; canComplete: boolean };
+type AttachmentAuthorizer = (row: Doc<"statementTransactions">) => Promise<AttachmentAccess>;
+
+async function memberAttachmentAccess(ctx: MutationCtx, args: { serviceToken: string; actor: string }, row: Doc<"statementTransactions">) {
   const access = await member(ctx, args, "documents");
-  const row = await ctx.db.get(args.id);
-  if (!row || row.deletedAt) throw new ConvexError("Transaction not found");
   requireScope(access, row);
+  return { actor: access.actor, canComplete: Boolean(access.permissions?.includes("complete")) };
+}
+
+async function transactionForAttachment(ctx: MutationCtx, id: Id<"statementTransactions">, authorize: AttachmentAuthorizer) {
+  const row = await ctx.db.get(id);
+  if (!row || row.deletedAt) throw new ConvexError("Transaction not found");
+  const access = await authorize(row);
   if (!row.companyId || (row.companyId === "lovemedo" && !row.financialAccountId)) throw new ConvexError("Choose the company and account before attaching a file");
   return { access, row };
 }
@@ -68,67 +76,84 @@ function existingAttachmentResult(row: Doc<"statementTransactions">, document: D
   return completedByThisUpload ? { id: document._id, completionRevision: row.revision } : { id: document._id };
 }
 
+export const transactionAttachmentArgs = { id: recordId, revision: v.number(), contentHash: v.string(), complete: v.optional(v.boolean()) };
+export const transactionAttachmentInput = { ...transactionAttachmentArgs, storageId: v.id("_storage"), fileName: v.string(), contentType: v.string(), size: v.number() };
+export const preparedAttachmentResult = v.union(v.object({ uploadUrl: v.string() }), transactionAttachmentResult);
+export const savedAttachmentResult = v.union(transactionAttachmentResult, v.object({ error: v.string() }));
+type AttachmentRequest = { id: Id<"statementTransactions">; revision: number; contentHash: string; complete?: boolean };
+
+export async function prepareStatementAttachment(ctx: MutationCtx, args: AttachmentRequest, authorize: AttachmentAuthorizer) {
+  const { row } = await transactionForAttachment(ctx, args.id, authorize);
+  const existing = await existingTransactionAttachment(ctx, row, `attachment:${row._id}:${args.contentHash}`);
+  if (existing) return existingAttachmentResult(row, existing, args);
+  if (row.revision !== args.revision) throw new ConvexError("Transaction changed; reload before attaching");
+  if (row.status === "completed" || row.doneAt || row.forgottenAt) throw new ConvexError("Reopen the transaction before attaching a file");
+  if (row.documentIds.length >= 20) throw new ConvexError("Document limit reached");
+  return { uploadUrl: await ctx.storage.generateUploadUrl() };
+}
+
+export async function saveStatementAttachment(ctx: MutationCtx, args: AttachmentRequest & {
+  storageId: Id<"_storage">; fileName: string; contentType: string; size: number;
+}, authorize: AttachmentAuthorizer) {
+  let target;
+  try {
+    target = await transactionForAttachment(ctx, args.id, authorize);
+  } catch (error) {
+    if (!(error instanceof ConvexError)) throw error;
+    await ctx.storage.delete(args.storageId);
+    return { error: String(error.data) };
+  }
+  const { access, row } = target;
+  const contentHash = `attachment:${row._id}:${args.contentHash}`;
+  const existing = await existingTransactionAttachment(ctx, row, contentHash);
+  if (existing) {
+    if (existing.storageId !== args.storageId) await ctx.storage.delete(args.storageId);
+    return existingAttachmentResult(row, existing, args);
+  }
+  if (row.revision !== args.revision || row.status === "completed" || row.doneAt || row.forgottenAt || row.documentIds.length >= 20) {
+    await ctx.storage.delete(args.storageId);
+    return { error: "Transaction changed or can no longer accept attachments. Reload and try again." };
+  }
+  const eligibleForCompletion = args.complete && access.canComplete && !row.reviewReasons.length && BigInt(row.amountMinor) > 0n;
+  const existingAllocation = eligibleForCompletion && await ctx.db.query("statementLinks")
+    .withIndex("by_transactionId", q => q.eq("transactionId", row._id)).first();
+  const completed = eligibleForCompletion && !existingAllocation;
+  const at = now(), revision = row.revision + 1;
+  const id = await ctx.db.insert("statementDocuments", {
+    companyId: row.companyId, financialAccountId: row.financialAccountId, fileName: args.fileName, contentType: args.contentType,
+    size: args.size, storageId: args.storageId, contentHash, origin: "file", status: "ready", documentType: "supporting",
+    evidence: [], reviewReasons: [], attempts: 0, quarantined: false, transactionIds: [row._id], createdAt: at, updatedAt: at,
+  });
+  if (completed) {
+    await ctx.db.insert("statementLinks", {
+      transactionId: row._id, documentId: id, amountMinor: row.amountMinor, currency: row.currency,
+      note: "Full amount confirmed by direct attachment", createdBy: access.actor, createdAt: at,
+    });
+  }
+  await ctx.db.patch(row._id, {
+    documentIds: [...row.documentIds, id], documentState: "available", revision, updatedAt: at,
+    ...(completed ? statementCompletionFields(access.actor, at, "uploaded_pdf") : {}),
+  });
+  await audit(ctx, access.actor, "transaction", row._id, "document_attached", JSON.stringify({ documentId: id, fileName: args.fileName }));
+  if (completed) await audit(ctx, access.actor, "transaction", row._id, "complete", JSON.stringify({ documentId: id, reason: "uploaded_pdf" }));
+  return completed ? { id, completionRevision: revision } : { id };
+}
+
 export const prepareTransactionAttachment = mutation({
-  args: { ...authArgs, id: recordId, revision: v.number(), contentHash: v.string(), complete: v.optional(v.boolean()) },
-  returns: v.union(v.object({ uploadUrl: v.string() }), transactionAttachmentResult),
-  handler: async (ctx, args) => {
-    const { row } = await transactionForAttachment(ctx, args);
-    const existing = await existingTransactionAttachment(ctx, row, `attachment:${row._id}:${args.contentHash}`);
-    if (existing) return existingAttachmentResult(row, existing, args);
-    if (row.revision !== args.revision) throw new ConvexError("Transaction changed; reload before attaching");
-    if (row.status === "completed" || row.doneAt || row.forgottenAt) throw new ConvexError("Reopen the transaction before attaching a file");
-    if (row.documentIds.length >= 20) throw new ConvexError("Document limit reached");
-    return { uploadUrl: await ctx.storage.generateUploadUrl() };
+  args: { ...authArgs, ...transactionAttachmentArgs },
+  returns: preparedAttachmentResult,
+  handler: (ctx, args) => {
+    authorize(args.serviceToken);
+    return prepareStatementAttachment(ctx, args, row => memberAttachmentAccess(ctx, args, row));
   },
 });
 
 export const attachTransactionFile = mutation({
-  args: { ...authArgs, id: recordId, revision: v.number(), storageId: v.id("_storage"), contentHash: v.string(), fileName: v.string(), contentType: v.string(), size: v.number(), complete: v.optional(v.boolean()) },
-  returns: v.union(transactionAttachmentResult, v.object({ error: v.string() })),
-  handler: async (ctx, args) => {
+  args: { ...authArgs, ...transactionAttachmentInput },
+  returns: savedAttachmentResult,
+  handler: (ctx, args) => {
     authorize(args.serviceToken);
-    let target;
-    try {
-      target = await transactionForAttachment(ctx, args);
-    } catch (error) {
-      if (!(error instanceof ConvexError)) throw error;
-      await ctx.storage.delete(args.storageId);
-      return { error: String(error.data) };
-    }
-    const { access, row } = target;
-    const contentHash = `attachment:${row._id}:${args.contentHash}`;
-    const existing = await existingTransactionAttachment(ctx, row, contentHash);
-    if (existing) {
-      if (existing.storageId !== args.storageId) await ctx.storage.delete(args.storageId);
-      return existingAttachmentResult(row, existing, args);
-    }
-    if (row.revision !== args.revision || row.status === "completed" || row.doneAt || row.forgottenAt || row.documentIds.length >= 20) {
-      await ctx.storage.delete(args.storageId);
-      return { error: "Transaction changed or can no longer accept attachments. Reload and try again." };
-    }
-    const eligibleForCompletion = args.complete && access.permissions?.includes("complete") && !row.reviewReasons.length && BigInt(row.amountMinor) > 0n;
-    const existingAllocation = eligibleForCompletion && await ctx.db.query("statementLinks")
-      .withIndex("by_transactionId", q => q.eq("transactionId", row._id)).first();
-    const completed = eligibleForCompletion && !existingAllocation;
-    const at = now(), revision = row.revision + 1;
-    const id = await ctx.db.insert("statementDocuments", {
-      companyId: row.companyId, financialAccountId: row.financialAccountId, fileName: args.fileName, contentType: args.contentType,
-      size: args.size, storageId: args.storageId, contentHash, origin: "file", status: "ready", documentType: "supporting",
-      evidence: [], reviewReasons: [], attempts: 0, quarantined: false, transactionIds: [row._id], createdAt: at, updatedAt: at,
-    });
-    if (completed) {
-      await ctx.db.insert("statementLinks", {
-        transactionId: row._id, documentId: id, amountMinor: row.amountMinor, currency: row.currency,
-        note: "Full amount confirmed by direct attachment", createdBy: access.actor, createdAt: at,
-      });
-    }
-    await ctx.db.patch(row._id, {
-      documentIds: [...row.documentIds, id], documentState: "available", revision, updatedAt: at,
-      ...(completed ? statementCompletionFields(access.actor, at, "uploaded_pdf") : {}),
-    });
-    await audit(ctx, access.actor, "transaction", row._id, "document_attached", JSON.stringify({ documentId: id, fileName: args.fileName }));
-    if (completed) await audit(ctx, access.actor, "transaction", row._id, "complete", JSON.stringify({ documentId: id, reason: "uploaded_pdf" }));
-    return completed ? { id, completionRevision: revision } : { id };
+    return saveStatementAttachment(ctx, args, row => memberAttachmentAccess(ctx, args, row));
   },
 });
 
@@ -140,10 +165,10 @@ export const initialize = mutation({ args: { serviceToken: v.string() }, returns
   for (const [companyId, lastFour] of [["amg-holding", "5196"], ["artec", "4440"], ["inch-engineering", "6805"]] as const) await ctx.db.insert("statementCards", { companyId, lastFour, label: `Card •${lastFour}`, active: true });
   await ctx.db.insert("statementConfiguration", { key: "initialized", initializedAt: now() }); return null;
 } });
-export const bootstrap = query({ args: authArgs, returns: v.object({ accounts:v.array(v.object({id:v.string(),companyId:statementCompany,name:v.string(),provider:v.string(),historical:v.boolean(),verified:v.boolean()})), companies: v.array(v.object({ id: statementCompany, name: v.string() })), cards: v.array(statementCardPublic), actor: statementActor, canManage: v.boolean(), canManageAllAddresses: v.boolean(), permissions:v.array(v.string()), accountIds:v.array(v.string()), inbox: v.string() }), handler: async (ctx, args) => {
+export const bootstrap = query({ args: authArgs, returns: v.object({ accounts:v.array(v.object({id:v.string(),companyId:statementCompany,name:v.string(),provider:v.string(),historical:v.boolean(),verified:v.boolean()})), companies: v.array(v.object({ id: statementCompany, name: v.string() })), cards: v.array(statementCardPublic), actor: statementActor, canManage: v.boolean(), canManageAllAddresses: v.boolean(), canManagePartnerLinks: v.boolean(), permissions:v.array(v.string()), accountIds:v.array(v.string()), inbox: v.string() }), handler: async (ctx, args) => {
   const access = await member(ctx, args); const cards = await ctx.db.query("statementCards").take(200);
   const accounts=(await ctx.db.query("statementAccounts").take(500)).filter(a=>canReadScope(access,{companyId:a.companyId,financialAccountId:a.key})).map(a=>({id:a.key,companyId:a.companyId,name:a.name,provider:a.provider,historical:a.historical,verified:a.verified}));
-  return { accounts, companies: statementCompanies.filter(c => access.companyIds.includes(c.id)), cards: cards.filter(card => canReadScope(access,card)).map(publicSimple), actor: access.actor, canManage: access.manage && Boolean(access.permissions?.includes("settings")), canManageAllAddresses: canManageStatementAddressOverview(access), permissions:access.permissions??[],accountIds:access.accountIds??[], inbox: "statements@finance.thatcanadian.dev" };
+  return { accounts, companies: statementCompanies.filter(c => access.companyIds.includes(c.id)), cards: cards.filter(card => canReadScope(access,card)).map(publicSimple), actor: access.actor, canManage: access.manage && Boolean(access.permissions?.includes("settings")), canManageAllAddresses: canManageStatementAddressOverview(access), canManagePartnerLinks: isStatementOwner(access), permissions:access.permissions??[],accountIds:access.accountIds??[], inbox: "statements@finance.thatcanadian.dev" };
 } });
 export const listTransactions = query({ args: { ...authArgs, scanCursor:v.optional(v.string()), scan:v.optional(v.boolean()), exporting:v.optional(v.boolean()), companyId: v.optional(v.string()), search: v.optional(v.string()), status: v.optional(v.string()), direction: v.optional(v.string()), source: v.optional(v.string()), currency: v.optional(v.string()), from: v.optional(v.string()), to: v.optional(v.string()), sort: v.optional(v.string()), order: v.optional(v.string()), offset: v.optional(v.number()), limit: v.optional(v.number()), financialAccountId: v.optional(v.string()), card: v.optional(v.string()), cardLabels: v.optional(v.array(v.string())), pdf: v.optional(v.string()), address: v.optional(v.string()), visibility: v.optional(v.string()), amountFrom: v.optional(v.string()), amountTo: v.optional(v.string()), trashed: v.optional(v.boolean()) }, returns: v.object({ scanCursor:v.optional(v.string()),scanDone:v.optional(v.boolean()), transactions: v.array(statementTransactionPublic), total: v.number(), hasMore: v.boolean(), offset: v.number(), truncated: v.boolean(), totals: v.array(v.object({ currency: v.string(), inMinor: v.string(), outMinor: v.string() })) }), handler: async (ctx, args) => {
   const access = await member(ctx, args,args.exporting?"export":"view"); const context = statementContext(args.companyId ?? "all"), selected = context.companyId;

@@ -71,6 +71,7 @@ import type * as statementLibrary from "../statementLibrary.js";
 import type * as statementMailboxSchema from "../statementMailboxSchema.js";
 import type * as statementMailboxSync from "../statementMailboxSync.js";
 import type * as statementMailboxes from "../statementMailboxes.js";
+import type * as statementPartnerReview from "../statementPartnerReview.js";
 import type * as statementProcessing from "../statementProcessing.js";
 import type * as statementRevolut from "../statementRevolut.js";
 import type * as statementRevolutFeed from "../statementRevolutFeed.js";
@@ -152,6 +153,7 @@ declare const fullApi: ApiFromModules<{
   statementMailboxSchema: typeof statementMailboxSchema;
   statementMailboxSync: typeof statementMailboxSync;
   statementMailboxes: typeof statementMailboxes;
+  statementPartnerReview: typeof statementPartnerReview;
   statementProcessing: typeof statementProcessing;
   statementRevolut: typeof statementRevolut;
   statementRevolutFeed: typeof statementRevolutFeed;

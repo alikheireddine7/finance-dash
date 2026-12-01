@@ -96,8 +96,10 @@ test("demo row attachment and Done stay linked to their originating transaction"
   await row.getByRole("button", { name: "Attach file", exact: true }).click();
   const receipt = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLbtAAAAABJRU5ErkJggg==", "base64");
   await (await chooser).setFiles({ name: "demo-meeting-room-receipt.png", mimeType: "image/png", buffer: receipt });
-  await expect(page.getByText("File attached.", { exact: true })).toBeVisible();
-  await openDemoWorkspace(page, demo.workspace, demo.otherExpense);
+  await expect(page.getByText("File attached. Transaction completed.", { exact: true })).toBeVisible();
+  const completedQuery = new URLSearchParams({ company: demo.workspace, view: "completed", search: demo.otherExpense });
+  await page.goto(`/statements?${completedQuery}`);
+  await expect(row.getByText("Completed", { exact: true })).toBeVisible();
   const file = (await row.getByRole("link", { name: "Open attached file" }).getAttribute("href"))!;
   const original = await page.request.get(file);
   expect(original.ok()).toBe(true);

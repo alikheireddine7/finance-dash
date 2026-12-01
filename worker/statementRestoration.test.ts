@@ -95,21 +95,34 @@ test("named card filters respect the saved company, account and source mapping",
   assert.equal((await list([])).total, 0);
 });
 
-test("a direct attachment is repeatable and Done leaves accounting evidence intact", async () => {
+test("a direct attachment completes and allocates once, and undo keeps the original evidence", async () => {
   const { t, ids } = await fixture();
   const id = ids[0];
   const store = () => t.run(ctx => ctx.storage.store(new Blob(["original supporting file"], { type: "application/pdf" })));
   const contentHash = "a".repeat(64);
-  const target = { ...auth, id, revision: 1, contentHash };
+  const target = { ...auth, id, revision: 1, contentHash, complete: true };
   const original = await store();
   const saved = await t.mutation(api.statements.attachTransactionFile, {
     ...target, storageId: original, fileName: "support.pdf", contentType: "application/pdf", size: 24,
   });
-  assert.ok(saved.id);
+  assert.ok("id" in saved);
+  assert.equal(saved.completionRevision, 2);
   assert.deepEqual(await t.mutation(api.statements.prepareTransactionAttachment, target), saved);
   const pending = () => t.query(api.statements.listTransactions, { ...auth, companyId: "revolut-lmd", status: "pending" });
   assert.equal((await pending()).total, 0);
-  assert.deepEqual(await t.query(api.statements.listLinks, { ...auth, transactionId: id }), []);
+  const links = await t.query(api.statements.listLinks, { ...auth, transactionId: id });
+  assert.deepEqual(links.map(link => [link.documentId, link.amountMinor, link.currency]), [[saved.id, "10000", "EUR"]]);
+  const completed = await t.query(api.statements.listTransactions, { ...auth, companyId: "revolut-lmd", status: "completed" });
+  assert.equal(completed.transactions[0].completionReason, "uploaded_pdf");
+  const undo = (expectedRevision: number) => t.mutation(api.statements.transactionActions, { ...auth, ids: [id], action: "reopen", reason: "Undo completion after attaching a file", expectedRevision });
+  assert.equal((await undo(1))[0].outcome, "failed");
+  assert.equal((await undo(2))[0].outcome, "success");
+  assert.deepEqual(await t.mutation(api.statements.prepareTransactionAttachment, target), { id: saved.id });
+  const reopened = (await pending()).transactions[0];
+  assert.equal(reopened.status, "pending");
+  assert.equal(reopened.completedAt, undefined);
+  assert.deepEqual(reopened.documentIds, [saved.id]);
+  assert.deepEqual(await t.query(api.statements.listLinks, { ...auth, transactionId: id }), links);
   const result = await t.mutation(api.statements.transactionActions, { ...auth, ids: [ids[1]], action: "done" });
   assert.equal(result[0].outcome, "success");
   const done = await t.query(api.statements.listTransactions, { ...auth, companyId: "amex-lmd", status: "done" });
@@ -117,6 +130,33 @@ test("a direct attachment is repeatable and Done leaves accounting evidence inta
   assert.equal((await t.query(api.statements.listTransactions, { ...auth, companyId: "amex-lmd", status: "pending" })).total, 0);
   await t.mutation(api.statements.linkDocument, { ...auth, id: saved.id, transactionId: id, unlink: true });
   assert.equal((await pending()).total, 1);
+});
+
+test("upload-only access and an existing partial allocation cannot complete a transaction", async () => {
+  const { t, ids: [id] } = await fixture();
+  await t.run(async ctx => {
+    const aza = await ctx.db.query("statementMembers").withIndex("by_actor", q => q.eq("actor", "Alaa")).unique();
+    await ctx.db.patch(aza!._id, { permissions: ["view", "documents"] });
+  });
+  const attach = async (actor: string, revision: number, hash: string) => {
+    const storageId = await t.run(ctx => ctx.storage.store(new Blob([hash], { type: "application/pdf" })));
+    return t.mutation(api.statements.attachTransactionFile, {
+      ...auth, actor, id, revision, storageId, contentHash: hash.repeat(64), fileName: "support.pdf",
+      contentType: "application/pdf", size: 1, complete: true,
+    });
+  };
+  const first = await attach("Alaa", 1, "a");
+  assert.ok("id" in first);
+  assert.equal(first.completionRevision, undefined);
+  await t.mutation(api.statements.linkDocument, { ...auth, id: first.id, transactionId: id, amount: "25.00" });
+  const second = await attach("Ali", 3, "b");
+  assert.ok("id" in second);
+  assert.equal(second.completionRevision, undefined);
+  const allocations = await t.query(api.statements.listLinks, { ...auth, transactionId: id });
+  assert.deepEqual(allocations.map(link => [link.documentId, link.amountMinor]), [[first.id, "2500"]]);
+  const row = (await t.query(api.statements.listTransactions, { ...auth, companyId: "revolut-lmd" })).transactions[0];
+  assert.equal(row.status, "pending");
+  assert.deepEqual(row.documentIds, [first.id, second.id]);
 });
 
 function begin(

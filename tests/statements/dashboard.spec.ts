@@ -56,8 +56,8 @@ test("company queues remember their search and page, and copy the filtered invoi
   expect((await page.evaluate(() => navigator.clipboard.readText())).split("\n").slice(2)).toHaveLength(1);
 });
 
-test("Attach and Done are direct row actions that return to Pending", async ({ page }) => {
-  await page.goto("/statements?company=inch-digital&search=Synthetic%20hosting%209&status=all");
+test("Attach completes the row, Undo keeps its file, and Done returns to Pending", async ({ page }) => {
+  await page.goto("/statements?company=inch-digital&search=Synthetic%20hosting%208&status=all");
   const filters = page.getByRole("form", { name: "Transaction filters" });
   for (const name of ["PDF", "Address", "Status", "Hidden"]) await expect(filters.getByRole("combobox", { name, exact: true })).toBeVisible();
   await expect(filters.getByLabel("From", { exact: true })).toBeVisible();
@@ -68,15 +68,19 @@ test("Attach and Done are direct row actions that return to Pending", async ({ p
     page.getByRole("button", { name: "Attach file", exact: true }).click(),
   ]);
   await chooser.setFiles({ name: "synthetic-receipt.png", mimeType: "image/png", buffer: Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLbtAAAAABJRU5ErkJggg==", "base64") });
-  await expect(page.getByText("File attached.", { exact: true })).toBeVisible();
+  await expect(page.getByText("File attached. Transaction completed.", { exact: true })).toBeVisible();
   await expect(page.getByText("No transactions match this view.")).toBeVisible();
   await expect(filters.getByRole("combobox", { name: "Status", exact: true })).toHaveValue("Pending");
   await expect(page.getByRole("dialog")).toHaveCount(0);
 
-  await filters.getByRole("combobox", { name: "Status", exact: true }).click();
-  await page.getByRole("option", { name: "All", exact: true }).click();
-  await filters.getByRole("button", { name: "Apply", exact: true }).click();
-  await expect(page.locator("tbody")).toContainText("File attached");
+  const saved = await page.request.get("/api/statements/transactions?companyId=inch-digital&search=Synthetic%20hosting%208&status=completed");
+  expect(saved.ok()).toBe(true);
+  expect((await saved.json()).transactions).toMatchObject([{ status: "completed", completionReason: "uploaded_pdf" }]);
+  await page.getByRole("button", { name: "Undo completion", exact: true }).click();
+  await expect(page.getByText("Transaction returned to Pending. The file is still attached.")).toBeVisible();
+  const reopened = page.getByRole("row").filter({ hasText: "Synthetic hosting 8" });
+  await expect(reopened.getByText("Pending", { exact: true })).toBeVisible();
+  await expect(reopened.getByRole("link", { name: "Open attached file" })).toBeVisible();
 
   await page.getByRole("textbox", { name: "Search transactions" }).fill("Synthetic hosting 12");
   await page.getByRole("row").filter({ hasText: "Synthetic hosting 12" }).getByRole("button", { name: "Done", exact: true }).click();

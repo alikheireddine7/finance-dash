@@ -160,7 +160,8 @@ export async function handleStatementApi(request: Request, env: StatementEnv, se
       const input = await body(request);
       if (!Array.isArray(input.ids) || !input.ids.length || input.ids.length > 50 || input.ids.some(id => typeof id !== "string")) throw new Error("Select between 1 and 50 transactions");
       if (!["reconcile", "complete", "done", "undo_done", "reopen", "trash", "restore", "forget", "undo_forget", "hide", "unhide", "request"].includes(String(input.action))) throw new Error("Choose a valid transaction action");
-      return json(await convex.mutation(api.statements.transactionActions, { ...credentials, ids: input.ids as Id<"statementTransactions">[], action: input.action as "reconcile" | "complete" | "reopen" | "trash" | "restore", reason: typeof input.reason === "string" ? string(input.reason) : undefined }));
+      if (input.expectedRevision !== undefined && (!Number.isSafeInteger(input.expectedRevision) || Number(input.expectedRevision) < 1)) throw new Error("The current transaction revision is required");
+      return json(await convex.mutation(api.statements.transactionActions, { ...credentials, ids: input.ids as Id<"statementTransactions">[], action: input.action as "reconcile" | "complete" | "reopen" | "trash" | "restore", reason: typeof input.reason === "string" ? string(input.reason) : undefined, expectedRevision: typeof input.expectedRevision === "number" ? input.expectedRevision : undefined }));
     }
     const transaction = /^\/transactions\/([a-zA-Z0-9]+)$/.exec(route);
     const attachment = /^\/transactions\/([a-zA-Z0-9]+)\/attachments$/.exec(route);
@@ -168,7 +169,7 @@ export async function handleStatementApi(request: Request, env: StatementEnv, se
       const file = await readUpload(request, "a PDF or image"), contentType = attachmentContentType(file.bytes);
       const revision = Number(file.values.revision);
       if (!Number.isSafeInteger(revision) || revision < 1) throw new Error("The current transaction revision is required");
-      const target = { ...credentials, id: attachment[1] as Id<"statementTransactions">, revision, contentHash: await statementHash(file.bytes) };
+      const target = { ...credentials, id: attachment[1] as Id<"statementTransactions">, revision, contentHash: await statementHash(file.bytes), complete: file.values.complete === "true" };
       const prepared = await convex.mutation(api.statements.prepareTransactionAttachment, target);
       if ("id" in prepared) return json(prepared);
       const storageId = await saveFileAt(prepared.uploadUrl, file.bytes, contentType);

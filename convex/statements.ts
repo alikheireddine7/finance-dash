@@ -59,13 +59,21 @@ async function existingTransactionAttachment(ctx: MutationCtx, row: Doc<"stateme
   return document && !document.cancelledAt && row.documentIds.includes(document._id) ? document : undefined;
 }
 
+const transactionAttachmentResult = v.object({ id: documentId, completionRevision: v.optional(v.number()) });
+function existingAttachmentResult(row: Doc<"statementTransactions">, document: Doc<"statementDocuments">, request: { revision: number; complete?: boolean }) {
+  const completedByThisUpload = request.complete && row.revision === request.revision + 1
+    && row.status === "completed" && row.completionReason === "uploaded_pdf"
+    && row.completedAt === document.createdAt && row.documentIds.at(-1) === document._id;
+  return completedByThisUpload ? { id: document._id, completionRevision: row.revision } : { id: document._id };
+}
+
 export const prepareTransactionAttachment = mutation({
-  args: { ...authArgs, id: recordId, revision: v.number(), contentHash: v.string() },
-  returns: v.union(v.object({ uploadUrl: v.string() }), v.object({ id: documentId })),
+  args: { ...authArgs, id: recordId, revision: v.number(), contentHash: v.string(), complete: v.optional(v.boolean()) },
+  returns: v.union(v.object({ uploadUrl: v.string() }), transactionAttachmentResult),
   handler: async (ctx, args) => {
     const { row } = await transactionForAttachment(ctx, args);
     const existing = await existingTransactionAttachment(ctx, row, `attachment:${row._id}:${args.contentHash}`);
-    if (existing) return { id: existing._id };
+    if (existing) return existingAttachmentResult(row, existing, args);
     if (row.revision !== args.revision) throw new ConvexError("Transaction changed; reload before attaching");
     if (row.status === "completed" || row.doneAt || row.forgottenAt) throw new ConvexError("Reopen the transaction before attaching a file");
     if (row.documentIds.length >= 20) throw new ConvexError("Document limit reached");
@@ -74,8 +82,8 @@ export const prepareTransactionAttachment = mutation({
 });
 
 export const attachTransactionFile = mutation({
-  args: { ...authArgs, id: recordId, revision: v.number(), storageId: v.id("_storage"), contentHash: v.string(), fileName: v.string(), contentType: v.string(), size: v.number() },
-  returns: v.union(v.object({ id: documentId }), v.object({ error: v.string() })),
+  args: { ...authArgs, id: recordId, revision: v.number(), storageId: v.id("_storage"), contentHash: v.string(), fileName: v.string(), contentType: v.string(), size: v.number(), complete: v.optional(v.boolean()) },
+  returns: v.union(transactionAttachmentResult, v.object({ error: v.string() })),
   handler: async (ctx, args) => {
     authorize(args.serviceToken);
     let target;
@@ -91,21 +99,35 @@ export const attachTransactionFile = mutation({
     const existing = await existingTransactionAttachment(ctx, row, contentHash);
     if (existing) {
       if (existing.storageId !== args.storageId) await ctx.storage.delete(args.storageId);
-      return { id: existing._id };
+      return existingAttachmentResult(row, existing, args);
     }
     if (row.revision !== args.revision || row.status === "completed" || row.doneAt || row.forgottenAt || row.documentIds.length >= 20) {
       await ctx.storage.delete(args.storageId);
       return { error: "Transaction changed or can no longer accept attachments. Reload and try again." };
     }
-    const at = now();
+    const eligibleForCompletion = args.complete && access.permissions?.includes("complete") && !row.reviewReasons.length && BigInt(row.amountMinor) > 0n;
+    const existingAllocation = eligibleForCompletion && await ctx.db.query("statementLinks")
+      .withIndex("by_transactionId", q => q.eq("transactionId", row._id)).first();
+    const completed = eligibleForCompletion && !existingAllocation;
+    const at = now(), revision = row.revision + 1;
     const id = await ctx.db.insert("statementDocuments", {
       companyId: row.companyId, financialAccountId: row.financialAccountId, fileName: args.fileName, contentType: args.contentType,
       size: args.size, storageId: args.storageId, contentHash, origin: "file", status: "ready", documentType: "supporting",
       evidence: [], reviewReasons: [], attempts: 0, quarantined: false, transactionIds: [row._id], createdAt: at, updatedAt: at,
     });
-    await ctx.db.patch(row._id, { documentIds: [...row.documentIds, id], documentState: "available", revision: row.revision + 1, updatedAt: at });
+    if (completed) {
+      await ctx.db.insert("statementLinks", {
+        transactionId: row._id, documentId: id, amountMinor: row.amountMinor, currency: row.currency,
+        note: "Full amount confirmed by direct attachment", createdBy: access.actor, createdAt: at,
+      });
+    }
+    await ctx.db.patch(row._id, {
+      documentIds: [...row.documentIds, id], documentState: "available", revision, updatedAt: at,
+      ...(completed ? { status: "completed", reviewState: "reviewed", completedAt: at, completedBy: access.actor, completionReason: "uploaded_pdf", reopenedAt: undefined } : {}),
+    });
     await audit(ctx, access.actor, "transaction", row._id, "document_attached", JSON.stringify({ documentId: id, fileName: args.fileName }));
-    return { id };
+    if (completed) await audit(ctx, access.actor, "transaction", row._id, "complete", JSON.stringify({ documentId: id, reason: "uploaded_pdf" }));
+    return completed ? { id, completionRevision: revision } : { id };
   },
 });
 
@@ -201,11 +223,12 @@ export const updateTransaction = mutation({ args: { ...authArgs, id: recordId, e
   await applyStatementRules(ctx,args.id);
   await audit(ctx, access.actor, "transaction", args.id, "edited", JSON.stringify({ before: publicTransaction(existing), after: row, reviewed: args.reviewed })); return null;
 } });
-export const transactionActions = mutation({ args: { ...authArgs, ids: v.array(recordId), action: v.string(), reason: v.optional(v.string()) }, returns: v.array(v.object({ id: recordId, outcome: v.union(v.literal("success"), v.literal("failed"), v.literal("skipped")), message: v.string() })), handler: async (ctx, args) => {
+export const transactionActions = mutation({ args: { ...authArgs, ids: v.array(recordId), action: v.string(), reason: v.optional(v.string()), expectedRevision: v.optional(v.number()) }, returns: v.array(v.object({ id: recordId, outcome: v.union(v.literal("success"), v.literal("failed"), v.literal("skipped")), message: v.string() })), handler: async (ctx, args) => {
   const access = await member(ctx, args); if (!args.ids.length || args.ids.length > 50) throw new ConvexError("Select 1–50 transactions");
   const permissions = statementActionPermissions;
   const action = args.action as keyof typeof permissions;
   if (!Object.hasOwn(permissions, action)) throw new ConvexError("Unknown transaction action");
+  if (args.expectedRevision !== undefined && (action !== "reopen" || args.ids.length !== 1)) throw new ConvexError("A revision is supported only when reopening one transaction");
   requirePermission(access, permissions[action]);
   const results: Array<{ id: Id<"statementTransactions">; outcome: "success" | "failed" | "skipped"; message: string }> = [];
   for (const id of [...new Set(args.ids)]) {
@@ -213,6 +236,7 @@ export const transactionActions = mutation({ args: { ...authArgs, ids: v.array(r
     // Validate fully before any write. A failed item must not partially change.
     try {
       if (!row) throw new ConvexError("Transaction not found"); requireScope(access, row);
+      if (args.expectedRevision !== undefined && row.revision !== args.expectedRevision) throw new ConvexError("Transaction changed. Open the latest transaction to check it again.");
       const satisfied = action==="complete"&&Boolean(row.completedAt)||action==="done"&&Boolean(row.doneAt)||action==="undo_done"&&!row.doneAt||action==="forget"&&Boolean(row.forgottenAt)||action==="undo_forget"&&!row.forgottenAt||action==="hide"&&Boolean(row.hiddenAt)||action==="unhide"&&!row.hiddenAt||action==="trash"&&Boolean(row.deletedAt)||action==="restore"&&!row.deletedAt||action==="request"&&["requested","available"].includes(row.documentState??"");
       if(satisfied){results.push({id,outcome:"skipped",message:"Already in the requested state"});continue;}
       if (row.deletedAt && action !== "restore") throw new ConvexError("Restore this transaction first");
@@ -225,10 +249,10 @@ export const transactionActions = mutation({ args: { ...authArgs, ids: v.array(r
         let generated = false;
         for (const link of links) { const document = await ctx.db.get(link.documentId); if (!document || document.status !== "ready" || document.quarantined || document.cancelledAt) throw new ConvexError("Review each linked document"); requireScope(access, document); if (document.generatedInvoiceId) { const invoice = await ctx.db.get(document.generatedInvoiceId); if (invoice?.state !== "ready") throw new ConvexError("Regenerate stale or cancelled supporting documents first"); generated = true; } }
         patch.reviewState = "reviewed"; patch.status = action === "complete" ? "completed" : "reconciled";
-        if (action === "complete") { patch.completedAt = now(); patch.completedBy = access.actor; patch.completionReason = evidenceComplete ? generated ? "generated_document" : "uploaded_pdf" : `manual_review: ${args.reason!.trim()}`; }
+        if (action === "complete") { patch.completedAt = patch.updatedAt; patch.completedBy = access.actor; patch.completionReason = evidenceComplete ? generated ? "generated_document" : "uploaded_pdf" : `manual_review: ${args.reason!.trim()}`; patch.reopenedAt = undefined; }
       } else if (action === "done") { if (row.forgottenAt) throw new ConvexError("Undo Forget before marking Done"); patch.doneAt = now(); patch.doneBy = access.actor; }
       else if (action === "undo_done") { patch.doneAt = undefined; patch.doneBy = undefined; }
-      else if (action === "reopen") { patch.status = "pending"; patch.completedAt = undefined; patch.completedBy = undefined; patch.completionReason = undefined; patch.doneAt = undefined; patch.doneBy = undefined; }
+      else if (action === "reopen") { patch.status = "pending"; patch.completedAt = undefined; patch.completedBy = undefined; patch.completionReason = undefined; patch.doneAt = undefined; patch.doneBy = undefined; if (row.status === "completed") patch.reopenedAt = patch.updatedAt; }
       else if (action === "trash") { if (row.status !== "pending") throw new ConvexError("Reopen before moving to Trash"); patch.deletedAt = now(); }
       else if (action === "restore") patch.deletedAt = undefined;
       else if (action === "forget") { if (!args.reason?.trim()) throw new ConvexError("Enter a reason for forgetting this transaction"); patch.forgottenAt = now(); patch.forgottenReason = args.reason.trim().slice(0, 1000); }

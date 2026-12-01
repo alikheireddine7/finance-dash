@@ -19,7 +19,7 @@ export type StatementPermission = typeof statementPermissions[number];
 export interface StatementWorkflow {
   reviewState?: "pending" | "reviewed" | "unresolved";
   documentState?: "missing" | "requested" | "processing" | "available" | "failed" | "stale" | "cancelled";
-  completedAt?: string; completedBy?: string; completionReason?: string;
+  completedAt?: string; completedBy?: string; completionReason?: string; reopenedAt?: string;
   doneAt?: string; doneBy?: string; forgottenAt?: string; forgottenReason?: string; hiddenAt?: string;
   financialRevision?: number;
 }
@@ -44,10 +44,10 @@ export interface StatementTransaction extends StatementRow, StatementWorkflow {
   merchantResearch?: string; generatedInvoiceId?: string; generatedInvoiceNumber?: string; generatedInvoiceState?: "draft" | "ready"; counterpartyAddressMissing?: boolean; counterpartyKind?: "ours" | "supplier" | "customer";
 }
 
-export function statementQueueStatus(row: Pick<StatementTransaction, "status" | "doneAt" | "forgottenAt" | "documentState" | "generatedInvoiceId">): string {
+export function statementQueueStatus(row: Pick<StatementTransaction, "status" | "doneAt" | "forgottenAt" | "documentState" | "generatedInvoiceId" | "reopenedAt">): string {
   if (row.doneAt) return "done";
   if (row.forgottenAt) return "forgotten";
-  if (row.status === "pending" && row.documentState === "available") return row.generatedInvoiceId ? "ai_generated" : "attached";
+  if (row.status === "pending" && row.documentState === "available" && !row.reopenedAt) return row.generatedInvoiceId ? "ai_generated" : "attached";
   return row.status;
 }
 

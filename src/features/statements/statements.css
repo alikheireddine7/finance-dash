@@ -170,6 +170,8 @@
 .exact-setup code { font-size: 12px; overflow-wrap: anywhere; }
 .exact-setup details { margin-top: 15px; }
 .exact-records .data-table { min-width: 1150px; }
+.exact-transaction-records .data-table { min-width: 550px; }
+.exact-transaction-records td:nth-child(3) { max-width: 320px; white-space: normal; }
 .exact-records td:nth-child(5) { max-width: 250px; white-space: normal; }
 .exact-records td:last-child { position: sticky; right: 0; background: var(--panel); }
 .exact-operations { margin-top: 22px; }
@@ -336,8 +338,9 @@
 .statement-shell .data-table th { background: #f5f6fc; color: #667085; font-size: 10px; }
 .statement-shell .data-table td { vertical-align: middle; padding-block: 10px; }
 .statement-shell .data-table tbody tr:hover td { background: #f9faff; }
+.statement-transactions-table.primary-columns.scoped-company :is(th,td):nth-child(3),
 .statement-transactions-table.primary-columns :is(th,td):nth-child(7),
-.statement-transactions-table.primary-columns :is(th,td):nth-child(n+9):nth-child(-n+14) { display: none; }
+.statement-transactions-table.primary-columns :is(th,td):nth-child(n+9):nth-child(-n+13) { display: none; }
 .statement-transactions-table.primary-columns td:nth-child(5) { white-space: normal; min-width: 170px; max-width: 280px; }
 .statement-transactions-table td:nth-child(3) { min-width: 120px; max-width: 180px; white-space: normal; }
 .statement-transactions-table td:nth-child(4) { min-width: 155px; }

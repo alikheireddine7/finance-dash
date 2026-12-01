@@ -6,7 +6,7 @@ import { query, mutation, internalQuery, internalMutation, type QueryCtx, type M
 import type { Doc } from "./_generated/dataModel";
 import { exactData, exactKind, exactCompanyFields, exactDatasetFields, exactRecordFields } from "./exactSchema";
 import { statementActor, statementCompany } from "./statementSchema";
-import { exactKinds, exactResources, exactDeleteKinds, exactWritePayload, exactGuid, type ExactWriteKind, type ExactKind } from "../shared/exact";
+import { exactKinds, exactResources, exactDeleteKinds, exactWritePayload, exactGuid, exactTransactionCounterparties, type ExactWriteKind, type ExactKind } from "../shared/exact";
 import { normalizeStatementActor, statementCompanies } from "../shared/statements";
 
 const auth = { serviceToken: v.string(), actor: v.string() };
@@ -42,12 +42,12 @@ export const status = query({ args: auth, returns: v.object({ configured: v.bool
   return { configured: configured(), connected: c?.state === "connected", state: c?.state ?? "not_connected", error: c?.error, user: c?.user, lastDiscoveryAt: c?.lastDiscoveryAt,
     companies: companies.filter(x => x.active).map(({ division, name, code, currency, active }) => ({ division, name, code, currency, active, workspaceCompanyId: links.find(link => link.division === division)?.companyId ?? exactWorkspaceCompany(name) })), datasets: datasets.map(publicDataset) };
 } });
-export const records = query({ args: { ...auth, division: v.optional(v.number()), kind: exactKind }, returns: v.object({ records: v.array(v.object({ id: v.string(), division: v.number(), kind: exactKind, providerId: v.string(), parentId: v.string(), data: exactData, updatedAt: v.number() })), truncated: v.boolean(), datasets: v.array(datasetView) }), handler: async (ctx, args) => {
+export const records = query({ args: { ...auth, division: v.optional(v.number()), kind: exactKind }, returns: v.object({ records: v.array(v.object({ id: v.string(), division: v.number(), kind: exactKind, providerId: v.string(), parentId: v.string(), data: exactData, counterparty: v.optional(v.string()), updatedAt: v.number() })), truncated: v.boolean(), datasets: v.array(datasetView) }), handler: async (ctx, args) => {
   await access(ctx, args); const c = await connection(ctx);
   if (c?.state !== "connected") throw new ConvexError("Connect Exact to access its records");
   if (!c.lastDiscoveryAt || c.lastDiscoveryAt < Date.now() - 26 * 60 * 60 * 1000) throw new ConvexError("Exact company permissions need to be refreshed before viewing records");
   const companies = args.division ? [await company(ctx, args.division)] : (await ctx.db.query("exactCompanies").take(1001)).filter(x => x.active);
-  const result: Array<{ id: string; division: number; kind: ExactKind; providerId: string; parentId: string; data: Doc<"exactRecords">["data"]; updatedAt: number }> = [], datasets: ReturnType<typeof publicDataset>[] = [];
+  const result: Array<{ id: string; division: number; kind: ExactKind; providerId: string; parentId: string; data: Doc<"exactRecords">["data"]; counterparty?: string; updatedAt: number }> = [], datasets: ReturnType<typeof publicDataset>[] = [];
   let remaining = 2001, truncated = false;
   for (const co of companies) {
     const ds = await dataset(ctx, co.division, args.kind); if (!ds) continue;
@@ -55,8 +55,11 @@ export const records = query({ args: { ...auth, division: v.optional(v.number())
     if (ds.state === "access_denied") continue;
     if (remaining <= 0) { truncated = true; continue; }
     const rows = await ctx.db.query("exactRecords").withIndex("by_division_and_kind_and_generation_and_providerId", q => q.eq("division", co.division).eq("kind", args.kind).eq("generation", ds.generation)).take(remaining);
+    const complete = rows.length < remaining && Boolean(ds.lastCompletedAt) && (ds.state === "ready" || Boolean(ds.buildingGeneration));
     remaining -= rows.length;
-    for (const row of rows) if (!row.deleted && (!["invoices", "purchases"].includes(args.kind) || row.data.LineNumber === 0)) result.push({ id: row._id, division: row.division, kind: row.kind, providerId: row.providerId, parentId: row.parentId, data: row.data, updatedAt: row.updatedAt });
+    const visible = rows.filter(row => !row.deleted && (!["invoices", "purchases"].includes(args.kind) || row.data.LineNumber === 0));
+    const names = args.kind === "transactions" ? exactTransactionCounterparties(visible, co.name, complete) : [];
+    for (const [index, row] of visible.entries()) result.push({ id: row._id, division: row.division, kind: row.kind, providerId: row.providerId, parentId: row.parentId, data: row.data, counterparty: names[index], updatedAt: row.updatedAt });
   }
   return { records: result.slice(0, 2000), truncated: truncated || remaining === 0, datasets };
 } });

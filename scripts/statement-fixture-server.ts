@@ -13,10 +13,16 @@ import { handleStatementApi, type StatementEnv } from "../worker/statements";
 import { handleStatementInvoices } from "../worker/statementInvoices";
 import { handleMailboxApi } from "../worker/statementMailboxes";
 import { handleCaptureDevice } from "../worker/receiptCapture";
+import { handleExactApi } from "../worker/exact";
 import { invoiceHtml } from "../worker/statementInvoicePdf";
 process.env.CONVEX_SERVICE_TOKEN = "isolated-statement-fixture";
 const auth = { serviceToken: process.env.CONVEX_SERVICE_TOKEN, actor: "Ali" };
+const fixturePort = Number(process.env.STATEMENTS_FIXTURE_PORT ?? 5179);
+const backendPort = Number(process.env.STATEMENTS_FIXTURE_BACKEND_PORT ?? 8796);
+const fixtureOrigin = `http://127.0.0.1:${fixturePort}`;
+const backendOrigin = `http://127.0.0.1:${backendPort}`;
 const modules = {
+  "../convex/exact.ts": () => import("../convex/exact"),
   "../convex/statementRevolut.ts": () => import("../convex/statementRevolut"),
   "../convex/rompslomp.ts": () => import("../convex/rompslomp"),
   "../convex/statementMailboxes.ts": () =>
@@ -108,6 +114,23 @@ for (const company of statementCompanies) {
     });
 }
 await t.run(async (ctx) => {
+  const division = 1001, now = Date.now(), generation = "fixture";
+  await ctx.db.insert("exactConnections", { key: "primary", state: "connected", leaseUntil: 0, nextAllowedAt: 0, lastDiscoveryAt: now });
+  await ctx.db.insert("exactCompanies", { division, name: "Artec", code: "fixture", currency: "EUR", active: true, moveDate: "", discoveredAt: now });
+  await ctx.db.insert("exactWorkspaceLinks", { division, companyId: "artec" });
+  await ctx.db.insert("exactDatasets", { division, kind: "transactions", generation, cursor: "5", state: "ready", lastCompletedAt: now, nextRunAt: now + 3600000, attempts: 0, pages: 1 });
+  const savedLines = [
+    { entry: "hosting", description: "Synthetic bank line", amount: -30, account: null, name: null, line: 0 },
+    { entry: "hosting", description: "Synthetic supplier line", amount: 30, account: "hosting-account", name: "Synthetic Hosting BV", line: 1 },
+    { entry: "unknown", description: "Synthetic unidentified line", amount: -13, account: null, name: null, line: 0 },
+  ];
+  for (const [index, row] of savedLines.entries()) {
+    const id = `fixture-line-${index}`;
+    await ctx.db.insert("exactRecords", {
+      division, kind: "transactions", generation, providerId: id, parentId: row.entry, deleted: false, updatedAt: now,
+      data: { ID: id, EntryID: row.entry, EntryNumber: 100 + index, LineNumber: row.line, Date: "2026-10-30", Description: row.description, Currency: "EUR", AmountFC: row.amount, Account: row.account, AccountName: row.name },
+    });
+  }
   for (let i = 0; i < 2101; i++)
     await ctx.db.insert("statementTransactions", {
       companyId: "artec",
@@ -169,7 +192,7 @@ globalThis.fetch = async (input, init) => {
 };
 const browser = await chromium.launch({ headless: true });
 const env = {
-  CONVEX_URL: "http://127.0.0.1:8796",
+  CONVEX_URL: backendOrigin,
   CONVEX_SERVICE_TOKEN: auth.serviceToken,
   OPENROUTER_API_KEY: "",
 } as StatementEnv;
@@ -178,7 +201,7 @@ const server = http.createServer(async (req, res) => {
     const chunks: Buffer[] = [];
     for await (const chunk of req) chunks.push(Buffer.from(chunk));
     const data = Buffer.concat(chunks),
-      url = new URL(req.url ?? "/", "http://127.0.0.1:8796");
+      url = new URL(req.url ?? "/", backendOrigin);
     if (url.pathname === "/api/query_ts") {
       res.setHeader("Content-Type", "application/json");
       res.end(JSON.stringify({ ts: "isolated-fixture" }));
@@ -238,7 +261,7 @@ const server = http.createServer(async (req, res) => {
     for (const [key, value] of Object.entries(req.headers))
       if (typeof value === "string") headers.set(key, value);
     // Vite's same-origin proxy retains the UI origin. Reconstruct the original request URL.
-    const requestUrl = `http://127.0.0.1:5179${url.pathname}${url.search}`;
+    const requestUrl = `${fixtureOrigin}${url.pathname}${url.search}`;
     const request = new Request(requestUrl, {
       method: req.method,
       headers,
@@ -284,6 +307,10 @@ const server = http.createServer(async (req, res) => {
       username: "Ali",
       role: "administrator",
     });
+    if (request.method === "GET") response ??= await handleExactApi(request, env, {
+      username: "Ali",
+      role: "administrator",
+    });
     response ??= await handleStatementApi(request, env, {
       username: "Ali",
       role: "administrator",
@@ -302,19 +329,19 @@ const server = http.createServer(async (req, res) => {
     );
   }
 });
-await new Promise<void>((resolve) => server.listen(8796, "127.0.0.1", resolve));
+await new Promise<void>((resolve) => server.listen(backendPort, "127.0.0.1", resolve));
 const vite = await createServer({
   envDir: false,
   server: {
     host: "127.0.0.1",
-    port: 5179,
+    port: fixturePort,
     strictPort: true,
     watch: { ignored: ["**/output/**"] },
-    proxy: { "/api": "http://127.0.0.1:8796" },
+    proxy: { "/api": backendOrigin },
   },
 });
 await vite.listen();
-console.log("Isolated synthetic Statements: http://127.0.0.1:5179/statements");
+console.log(`Isolated synthetic Statements: ${fixtureOrigin}/statements`);
 process.on("SIGTERM", () => {
   void Promise.all([vite.close(), browser.close()]).then(() =>
     server.close(() => process.exit(0)),

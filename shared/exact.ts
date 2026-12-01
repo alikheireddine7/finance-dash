@@ -25,10 +25,49 @@ export type ExactData = Record<string, string | number | boolean | null>;
 export interface ExactCompany { division: number; name: string; code: string; currency: string; active: boolean; workspaceCompanyId?: string }
 export interface ExactDataset { division: number; kind: ExactKind; state: string; lastCompletedAt?: number; error?: string; nextRunAt: number }
 export interface ExactConnectionStatus { configured: boolean; connected: boolean; state: string; error?: string; user?: string; lastDiscoveryAt?: number; companies: ExactCompany[]; datasets: ExactDataset[] }
-export interface ExactRecord { id: string; division: number; kind: ExactKind; providerId: string; parentId: string; data: ExactData; updatedAt: number }
+export interface ExactRecord { id: string; division: number; kind: ExactKind; providerId: string; parentId: string; data: ExactData; counterparty?: string; updatedAt: number }
 export interface ExactPage { records: ExactRecord[]; truncated: boolean; datasets: ExactDataset[] }
 export const exactSortKeys = ["company", "date", "number", "name", "description", "amount", "currency", "status", "dueDate"] as const;
 export type ExactSortKey = typeof exactSortKeys[number];
+
+const exactNameKey = (name: string) => name.trim().replace(/\s+/g, " ").toLowerCase();
+const exactText = (value: ExactData[string] | undefined) => typeof value === "string" ? value.trim() : "";
+
+/** Only borrow a name from a complete entry in the same division and snapshot. */
+export function exactTransactionCounterparties(rows: readonly { data: ExactData }[], companyName: string, complete: boolean) {
+  const companyKey = exactNameKey(companyName);
+  const nameOnLine = (row: { data: ExactData }) => {
+    const name = exactText(row.data.AccountName);
+    return exactNameKey(name) === companyKey ? "" : name;
+  };
+  type EntryNames = { names: Map<string, string>; accounts: Map<string, Map<string, string>> };
+  const entries = new Map<string, EntryNames>();
+  if (complete) for (const row of rows) {
+    const entryId = exactNameKey(exactText(row.data.EntryID));
+    if (!entryId) continue;
+    const entry = entries.get(entryId) ?? { names: new Map(), accounts: new Map() };
+    const name = nameOnLine(row);
+    if (name) entry.names.set(exactNameKey(name), name);
+    const accountId = exactNameKey(exactText(row.data.Account));
+    if (accountId) {
+      const accountNames = entry.accounts.get(accountId) ?? new Map<string, string>();
+      if (name) accountNames.set(exactNameKey(name), name);
+      entry.accounts.set(accountId, accountNames);
+    }
+    entries.set(entryId, entry);
+  }
+  return rows.map(row => {
+    const directName = nameOnLine(row);
+    if (directName) return directName;
+    if (exactText(row.data.AccountName)) return undefined;
+    const entry = entries.get(exactNameKey(exactText(row.data.EntryID)));
+    if (!entry) return undefined;
+    const account = exactNameKey(exactText(row.data.Account));
+    const names = account ? entry.accounts.get(account) : entry.accounts.size <= 1 ? entry.names : undefined;
+    return names?.size === 1 ? names.values().next().value : undefined;
+  });
+}
+
 export function exactDate(value: unknown): string {
   if (!value) return "";
   const match = /^\/Date\((-?\d+)(?:[+-]\d+)?\)\/$/.exec(String(value));
@@ -42,7 +81,7 @@ export function exactValue(row: ExactRecord, key: ExactSortKey, companies: Exact
     case "date": return exactDate(d.InvoiceDate ?? d.EntryDate ?? d.Date ?? d.DocumentDate ?? d.Modified);
     case "dueDate": return exactDate(d.DueDate);
     case "number": return String(d.InvoiceNumber ?? d.EntryNumber ?? d.Code ?? "");
-    case "name": return String(d.Name ?? d.InvoiceToName ?? d.SupplierName ?? d.AccountName ?? d.FileName ?? "");
+    case "name": return row.kind === "transactions" ? row.counterparty ?? "" : String(d.Name ?? d.InvoiceToName ?? d.SupplierName ?? d.AccountName ?? d.FileName ?? "");
     case "description": return String(d.Description ?? d.Subject ?? d.BankName ?? "");
     case "amount": return typeof (d.AmountFC ?? d.Amount) === "number" ? Number(d.AmountFC ?? d.Amount) : "";
     case "currency": return String(d.Currency ?? d.CurrencyCode ?? "");

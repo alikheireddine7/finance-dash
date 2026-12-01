@@ -33,6 +33,37 @@ test("Exact backend rejects missing membership and restricted statement membersh
   await t.run(async ctx => { const member = await ctx.db.query("statementMembers").first(); await ctx.db.patch(member!._id, { companyIds: ["amg-holding"] }); });
   await assert.rejects(t.query(api.exact.status, auth));
 });
+test("Exact fills a blank counterparty only from an unambiguous entry in the published snapshot", async () => {
+  const t = await setup();
+  const datasetId = await t.run(async ctx => {
+    const datasetId = await ctx.db.insert("exactDatasets", { division, kind: "transactions", generation: "current", cursor: "20", state: "ready", lastCompletedAt: Date.now(), nextRunAt: 0, attempts: 0, pages: 1 });
+    const addLine = (id: string, entry: string, data: Record<string, string | number>, generation = "current", deleted = false) =>
+      ctx.db.insert("exactRecords", { division, kind: "transactions", generation, providerId: id, parentId: entry, deleted, updatedAt: 1, data: { ID: id, EntryID: entry, ...data } });
+    await addLine("bank", "payment", { AmountFC: -30 });
+    await addLine("supplier", "payment", { Account: "supplier-1", AccountName: "Example Supplier" });
+    await addLine("new-snapshot", "payment", { AccountName: "New name" }, "building");
+    await addLine("deleted", "payment", { AccountName: "Deleted payer" }, "current", true);
+    await addLine("ambiguous", "split", { AmountFC: -30 });
+    await addLine("supplier-a", "split", { Account: "supplier-a", AccountName: "Supplier A" });
+    await addLine("supplier-b", "split", { Account: "supplier-b", AccountName: "Supplier B" });
+    await addLine("unnamed-account", "split", { Account: "supplier-a", AccountName: " " });
+    await addLine("unrelated", "different-entry", { AmountFC: -30 });
+    await addLine("own-name", "different-entry", { AccountName: "Test Company" });
+    return datasetId;
+  });
+  const read = () => t.query(api.exact.records, { ...auth, division, kind: "transactions" });
+  const initial = await read();
+  const names = new Map(initial.records.map(row => [row.providerId, row.counterparty]));
+  assert.equal(names.get("bank"), "Example Supplier");
+  assert.equal(names.get("unnamed-account"), "Supplier A");
+  for (const id of ["ambiguous", "unrelated", "own-name"]) assert.equal(names.get(id), undefined);
+  assert.equal(initial.records.find(row => row.providerId === "bank")?.data.AccountName, undefined);
+
+  await t.run(ctx => ctx.db.patch(datasetId, { state: "syncing" }));
+  const updating = await read();
+  assert.equal(updating.records.find(row => row.providerId === "bank")?.counterparty, undefined);
+  assert.equal(updating.records.find(row => row.providerId === "supplier")?.counterparty, "Example Supplier");
+});
 test("Exact partial pages preserve the published snapshot and checkpoint until completion", async () => {
   const t = await setup();
   const id = await t.run(async ctx => {

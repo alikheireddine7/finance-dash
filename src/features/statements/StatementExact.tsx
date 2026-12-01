@@ -14,20 +14,23 @@ type Operation = { id: string; division: number; kind: string; state: string; me
 const request = <T,>(path: string, options?: RequestInit) => statementRequest<T>(`/exact${path}`, options);
 const dateTime = (value?: number) => value ? new Date(value).toLocaleString() : "Not updated yet";
 const labels = { company: "Company", date: "Date", number: "Number / code", name: "Customer / supplier", description: "Description", amount: "Amount", currency: "Currency", status: "Status / type", dueDate: "Due date" };
+const transactionColumns = ["date", "name", "description", "amount"] as const;
 
 export function StatementExact({ revision, companyId }: { revision: number; companyId: string }) {
-  const [kind, setKind] = useUrlState<ExactKind>("exactView", "invoices", { allowedValues: exactVisibleKinds });
+  const [kind, setKind] = useUrlState<ExactKind>("exactView", "transactions", { allowedValues: exactVisibleKinds });
   const [linkDivision, setLinkDivision] = useState("");
   const [search, setSearch] = useUrlState("exactSearch", "");
   const [result, setResult] = useUrlState("exactResult", "");
   const [status, setStatus] = useState<ExactConnectionStatus | null>(null), [data, setData] = useState<ExactPage | null>(null);
-  const matches = status?.companies.filter(c => c.workspaceCompanyId === companyId) ?? [];
-  const division = matches.length === 1 ? String(matches[0].division) : "unlinked";
+  const companies = useMemo(() => status?.companies.filter(c => c.workspaceCompanyId === companyId) ?? [], [status, companyId]);
+  const division = companies.length === 1 ? String(companies[0].division) : "unlinked";
   const [operations, setOperations] = useState<Operation[]>([]), [tick, setTick] = useState(0), [page, setPage] = useState(0);
   const [error, setError] = useState(""), [busy, setBusy] = useState(false), [loading, setLoading] = useState(true);
   const [selected, setSelected] = useState<ExactRecord | null>(null), [editor, setEditor] = useState<{ kind: ExactWriteKind; row?: ExactRecord } | null>(null);
   const [fullSync, setFullSync] = useState(false), [notice, setNotice] = useState("");
-  const sort = useStatementSort("exact", exactSortKeys, "date");
+  const isTransactions = kind === "transactions";
+  const columns = isTransactions ? transactionColumns : exactSortKeys.filter(key => key !== "company");
+  const sort = useStatementSort(isTransactions ? "exactTransactions" : "exact", columns, "date");
   const refresh = useCallback(() => setTick(t => t + 1), []);
   useEffect(() => { const abort = new AbortController(); setError("");
     void Promise.all([request<ExactConnectionStatus>("/status", { signal: abort.signal }), request<Operation[]>("/operations", { signal: abort.signal })]).then(([s, ops]) => { setStatus(s); setOperations(ops.filter(op => s.companies.some(c => c.workspaceCompanyId === companyId && c.division === op.division))); }).catch(e => { if (!abort.signal.aborted) setError(e.message); }); return () => abort.abort();
@@ -37,8 +40,12 @@ export function StatementExact({ revision, companyId }: { revision: number; comp
     void request<ExactPage>(`/records?kind=${kind}&division=${division}`, { signal: abort.signal }).then(setData).catch(e => { if (!abort.signal.aborted) { setData(null); setError(e.message); } }).finally(() => { if (!abort.signal.aborted) setLoading(false); }); return () => abort.abort();
   }, [status?.connected, status?.lastDiscoveryAt, kind, division, tick, revision]);
   useEffect(() => { if (!status?.connected) return; const active = !status.lastDiscoveryAt || operations.some(o => ["queued", "running"].includes(o.state)) || status.datasets.some(d => ["queued", "syncing"].includes(d.state)); const timeout = window.setTimeout(refresh, active ? 5000 : 60000); return () => window.clearTimeout(timeout); }, [status, operations, refresh]);
-  const companies = status?.companies.filter(c => c.workspaceCompanyId === companyId) ?? [];
-  const rows = useMemo(() => (data?.records ?? []).filter(row => !search || Object.values(row.data).join(" ").toLowerCase().includes(search.toLowerCase()) || companies.find(c => c.division === row.division)?.name.toLowerCase().includes(search.toLowerCase())).sort((a, b) => sort.compare(exactValue(a, sort.sort, companies), exactValue(b, sort.sort, companies)) || a.id.localeCompare(b.id)), [data, search, companies, sort.sort, sort.order]);
+  const rows = useMemo(() => {
+    const term = search.trim().toLowerCase();
+    return (data?.records ?? [])
+      .filter(row => row.kind === kind && (!term || [row.counterparty, ...Object.values(row.data)].join(" ").toLowerCase().includes(term)))
+      .sort((a, b) => sort.compare(exactValue(a, sort.sort, companies), exactValue(b, sort.sort, companies)) || a.id.localeCompare(b.id));
+  }, [data, kind, search, companies, sort.sort, sort.order]);
   useEffect(() => setPage(0), [search, sort.sort, sort.order]);
   const shown = rows.slice(page * 50, page * 50 + 50), sources = data?.datasets ?? [];
   const pending = Boolean(status?.connected && (!status.lastDiscoveryAt || sources.some(s => !s.lastCompletedAt))), failed = sources.filter(s => ["failed", "access_denied"].includes(s.state));
@@ -59,7 +66,23 @@ export function StatementExact({ revision, companyId }: { revision: number; comp
       {pending && <div className="statement-notice">Exact records are still loading. Some companies or records are not shown yet.</div>}
       {stale && <div className="statement-validation">These saved records may be out of date. Use Update from Exact to check for changes.</div>}
       {failed.length > 0 && <div className="statement-validation">{failed.map(s => `${companies.find(c => c.division === s.division)?.name ?? s.division}: ${simpleStatementText(s.error ?? "Update failed")}`).join(" · ")}</div>}
-      <div className="table-wrap exact-records" aria-busy={loading}><table className="data-table"><thead><tr>{exactSortKeys.map(key => sort.head(key, key === "name" && kind === "attachments" ? "File name" : labels[key]))}<th>Actions</th></tr></thead><tbody>{shown.map(row => <tr key={row.id}>{exactSortKeys.map(key => <td key={key} className={key === "amount" ? "amount" : undefined}>{key === "amount" && typeof exactValue(row, key, companies) === "number" ? Number(exactValue(row, key, companies)).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 4 }) : String(exactValue(row, key, companies)) || "—"}</td>)}<td><Button variant="ghost" size="sm" onClick={() => setSelected(row)}>Details</Button></td></tr>)}{!shown.length && <tr><td colSpan={10} className="statement-empty">{loading ? "Loading saved Exact records…" : !status?.connected ? "Connect Exact to load company records." : pending ? "Waiting for Exact records to finish loading." : "No saved records match this view."}</td></tr>}</tbody></table></div>
+      <div className={`table-wrap exact-records${isTransactions ? " exact-transaction-records" : ""}`} aria-busy={loading}>
+        <table className="data-table">
+          <thead><tr>{columns.map(key => sort.head(key, key === "name" && isTransactions ? "Counterparty" : key === "name" && kind === "attachments" ? "File name" : labels[key]))}<th>Actions</th></tr></thead>
+          <tbody>{shown.map(row => <tr key={row.id}>
+            {columns.map(key => {
+              const value = exactValue(row, key, companies);
+              if (key === "amount" && typeof value === "number") {
+                const amount = value.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 4 });
+                const currency = isTransactions ? exactValue(row, "currency", companies) : "";
+                return <td key={key} className="amount">{amount}{currency && ` ${currency}`}</td>;
+              }
+              return <td key={key}>{String(value) || (key === "name" && isTransactions ? <span className="statement-muted">Unknown counterparty</span> : "—")}</td>;
+            })}
+            <td><Button variant="ghost" size="sm" onClick={() => setSelected(row)}>Details</Button></td>
+          </tr>)}{!shown.length && <tr><td colSpan={columns.length + 1} className="statement-empty">{loading ? "Loading saved Exact records…" : !status?.connected ? "Connect Exact to load company records." : pending ? "Waiting for Exact records to finish loading." : "No saved records match this view."}</td></tr>}</tbody>
+        </table>
+      </div>
       <div className="statement-pagination"><span>{rows.length} records in this view · {companies.length} connected companies{loading && <Loader2 className="spin" size={13} />}<InfoPopover label="When Exact was last updated">{sources.map(s => <p key={s.division}>{companies.find(c => c.division === s.division)?.name ?? s.division}: {statementStatusLabels[s.state] ?? s.state} · {dateTime(s.lastCompletedAt)}</p>)}Most records update every hour. Account books and tax codes update daily. Reloading the page uses saved records. Exact transactions include summary rows and detail rows, so adding all rows together would count some amounts twice.</InfoPopover></span><div className="row-actions"><Button variant="outline" size="sm" disabled={!page} onClick={() => setPage(p => p - 1)}><ChevronLeft size={14} />Previous</Button><Button variant="outline" size="sm" disabled={(page + 1) * 50 >= rows.length} onClick={() => setPage(p => p + 1)}>Next<ChevronRight size={14} /></Button></div></div>
     </section>
     {operations.length > 0 && <ExactOperations rows={operations} companies={companies} />}
@@ -81,7 +104,7 @@ function ExactDetails({ row, company, onClose, onEdit, onSaved }: { row: ExactRe
   const [requestId] = useState(() => crypto.randomUUID());
   const canEdit = exactWriteKinds.includes(row.kind as ExactWriteKind) && (!["invoices", "purchases"].includes(row.kind) || row.data.Status === 20);
   const download = async () => { setBusy(true); setError(""); try { const response = await fetch(`/api/statements/exact/attachment?division=${row.division}&id=${row.providerId}`); if (!response.ok) throw new Error((await response.json()).message || "Download failed"); const url = URL.createObjectURL(await response.blob()), a = document.createElement("a"); a.href = url; a.download = String(row.data.FileName ?? "attachment"); a.click(); window.setTimeout(() => URL.revokeObjectURL(url), 1000); } catch (e) { setError(e instanceof Error ? e.message : "Download failed"); } finally { setBusy(false); } };
-  return <StatementModal title={`${company} · ${exactResources[row.kind].label}`} onClose={onClose} busy={busy}><dl className="exact-details">{Object.entries(row.data).filter(([key, value]) => value !== null && !["Timestamp", "ID", "InvoiceID", "EntryID"].includes(key)).map(([key, value]) => <div key={key}><dt>{statementFieldLabel(key)}</dt><dd>{typeof value === "boolean" ? value ? "Yes" : "No" : /Date$|^Modified$/.test(key) ? exactDate(value) : String(value)}</dd></div>)}</dl><ErrorMessage error={error} />{row.kind === "documents" && <form onSubmit={async event => { event.preventDefault(); if (!file) return; setBusy(true); setError(""); try { const form = new FormData(); form.set("file", file); form.set("division", String(row.division)); form.set("documentId", row.providerId); form.set("requestId", requestId); form.set("confirmed", String(confirmed)); await request("/attachments", { method: "POST", body: form }); onSaved(); onClose(); } catch (e) { setError(e instanceof Error ? e.message : "Upload failed"); } finally { setBusy(false); } }}><label>Attach a file (up to 3 MB)<Input type="file" onChange={e => setFile(e.target.files?.[0] ?? null)} required /></label><label className="statement-checkbox"><Checkbox checked={confirmed} onCheckedChange={v => setConfirmed(Boolean(v))} />Upload this file to this company’s document in Exact.</label><Button type="submit" variant="outline" disabled={busy || !confirmed || !file || file.size > 3 * 1024 * 1024}><Upload size={14} />Upload file</Button></form>}<div className="statement-dialog-footer"><Button variant="outline" onClick={onClose}>Close</Button><div className="row-actions">{row.kind === "attachments" && <Button variant="outline" disabled={busy} onClick={() => void download()}><Download size={14} />Download</Button>}{canEdit && <Button className="primary-button" onClick={onEdit}>Edit {row.kind === "accounts" ? "contact" : row.kind === "documents" ? "subject" : "description / reference"}</Button>}</div></div></StatementModal>;
+  return <StatementModal title={`${company} · ${exactResources[row.kind].label}`} onClose={onClose} busy={busy}><dl className="exact-details">{row.kind === "transactions" && <div><dt>Counterparty</dt><dd>{row.counterparty ?? "Unknown counterparty"}</dd></div>}{Object.entries(row.data).filter(([key, value]) => value !== null && !["Timestamp", "ID", "InvoiceID", "EntryID"].includes(key) && !(row.kind === "transactions" && key === "AccountName")).map(([key, value]) => <div key={key}><dt>{statementFieldLabel(key)}</dt><dd>{typeof value === "boolean" ? value ? "Yes" : "No" : /Date$|^Modified$/.test(key) ? exactDate(value) : String(value)}</dd></div>)}</dl><ErrorMessage error={error} />{row.kind === "documents" && <form onSubmit={async event => { event.preventDefault(); if (!file) return; setBusy(true); setError(""); try { const form = new FormData(); form.set("file", file); form.set("division", String(row.division)); form.set("documentId", row.providerId); form.set("requestId", requestId); form.set("confirmed", String(confirmed)); await request("/attachments", { method: "POST", body: form }); onSaved(); onClose(); } catch (e) { setError(e instanceof Error ? e.message : "Upload failed"); } finally { setBusy(false); } }}><label>Attach a file (up to 3 MB)<Input type="file" onChange={e => setFile(e.target.files?.[0] ?? null)} required /></label><label className="statement-checkbox"><Checkbox checked={confirmed} onCheckedChange={v => setConfirmed(Boolean(v))} />Upload this file to this company’s document in Exact.</label><Button type="submit" variant="outline" disabled={busy || !confirmed || !file || file.size > 3 * 1024 * 1024}><Upload size={14} />Upload file</Button></form>}<div className="statement-dialog-footer"><Button variant="outline" onClick={onClose}>Close</Button><div className="row-actions">{row.kind === "attachments" && <Button variant="outline" disabled={busy} onClick={() => void download()}><Download size={14} />Download</Button>}{canEdit && <Button className="primary-button" onClick={onEdit}>Edit {row.kind === "accounts" ? "contact" : row.kind === "documents" ? "subject" : "description / reference"}</Button>}</div></div></StatementModal>;
 }
 
 function ExactEditor({ division, company, kind, row, onClose, onSaved }: { division: number; company: string; kind: ExactWriteKind; row?: ExactRecord; onClose: () => void; onSaved: () => void }) {

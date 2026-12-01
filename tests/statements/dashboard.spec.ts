@@ -105,6 +105,27 @@ test("Exact stays in company transactions and switches its source division with 
   await page.screenshot({path:"output/playwright/company-exact.png",fullPage:true});
 });
 
+test("Artec shows a compact Exact record and flags an unknown counterparty", async ({ page }) => {
+  await page.goto("/statements?company=artec&accounting=exact");
+  const table = page.getByRole("table");
+  const bankLine = table.getByRole("row").filter({ hasText: "Synthetic bank line" });
+  await expect(bankLine).toContainText("Synthetic Hosting BV");
+  await expect(bankLine).toContainText("-30.00 EUR");
+  await expect(table.getByRole("row").filter({ hasText: "Synthetic unidentified line" })).toContainText("Unknown counterparty");
+  await expect(table.getByRole("columnheader", { name: /Company|Due date|Number \/ code/ })).toHaveCount(0);
+  await table.getByRole("button", { name: "Counterparty", exact: true }).click();
+  await expect(page).toHaveURL(/exactTransactionsSort=name/);
+  await bankLine.getByRole("button", { name: "Details" }).click();
+  await expect(page.getByRole("dialog")).toContainText("Transaction number");
+  await page.getByRole("button", { name: "Close", exact: true }).click();
+  await page.getByRole("group", { name: "Company transaction sources" }).getByRole("button", { name: "Transactions", exact: true }).click();
+  await expect(table.getByRole("columnheader", { name: /Company \/ account/ })).toHaveCount(0);
+  await expect(table.getByRole("columnheader", { name: /Paid to \/ Received from/ })).toBeVisible();
+  await expect(table.getByRole("columnheader", { name: /Source/ })).toBeVisible();
+  await page.getByRole("group", { name: "Transaction direction" }).getByRole("button", { name: "Outgoing" }).click();
+  await expect(page).toHaveURL(/direction=out/);
+});
+
 test("MZS Bouw shows its Rompslomp connection inside transactions",async({page})=>{
   await page.goto("/statements?company=mzs-bouw&accounting=rompslomp");
   await expect(page.getByRole("heading",{name:"Rompslomp · MZS Bouw"})).toBeVisible();

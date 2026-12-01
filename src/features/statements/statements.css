@@ -25,6 +25,9 @@
 .statement-bell-popup li > button { flex: none; }
 .statement-bell-popup time, .statement-weekly-list small { display: block; color: var(--muted-foreground); margin-top: 3px; font-size: 12px; }
 .statement-bell-popup > p { padding: 0 16px 14px; margin: 0; }
+.statement-address-overview { display: grid; gap: 16px; min-width: 0; }
+.statement-address-overview > .statement-contact-filters { align-items: end; }
+.statement-address-overview .statement-overview-address { white-space: pre-line; min-width: 10rem; overflow-wrap: anywhere; }
 .statement-inbox { border: 0; background: transparent; color: var(--app-muted); padding: 0; font-size: 11px; cursor: pointer; }
 .statement-finance-link { color: var(--ink); font-size: 12px; text-decoration: none; }
 .statement-user { border-left: 1px solid var(--line); padding-left: 20px; font-weight: 600; white-space: nowrap; }

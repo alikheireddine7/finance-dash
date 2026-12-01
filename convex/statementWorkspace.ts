@@ -1,22 +1,104 @@
 import { v, ConvexError } from "convex/values";
-import { query, mutation, internalMutation } from "./_generated/server";
+import { query, mutation, internalMutation, type QueryCtx, type MutationCtx } from "./_generated/server";
+import type { Doc } from "./_generated/dataModel";
 import { paginationOptsValidator } from "convex/server";
-import { statementActor, statementCompany } from "./statementSchema";
+import { statementActor, statementAddressPublic, statementCompany } from "./statementSchema";
 import {
   statementMember,
   requireScope,
   canReadScope,
   requirePermission,
   validateAccount,
+  canManageStatementAddressOverview,
 } from "./statementAccess";
 import {
   statementPermissions,
   statementAccounts,
+  statementCompanies,
   statementIdentity,
 } from "../shared/statements";
 import { latestStatementWeeklyReminder, nextStatementWeeklyReminder } from "../shared/statementReminderSchedule";
 const auth = { serviceToken: v.string(), actor: v.string() };
 const stamp = () => new Date().toISOString();
+async function addressOverviewOwner(ctx: QueryCtx | MutationCtx, args: { serviceToken: string; actor: string }) {
+  const member = await statementMember(ctx, args, "contacts");
+  if (!canManageStatementAddressOverview(member)) throw new ConvexError("Owner access is required for All Addresses");
+  return member;
+}
+
+const companyAddressFields = { legalName: v.string(), shortName: v.string(), address: v.string() };
+export const addressOverview = query({
+  args: { ...auth, exporting: v.optional(v.boolean()) },
+  returns: v.object({
+    companies: v.array(v.object({ id: statementCompany, name: v.string(), ...companyAddressFields, revision: v.number() })),
+    contacts: v.array(statementAddressPublic),
+  }),
+  handler: async (ctx, args) => {
+    const member = await addressOverviewOwner(ctx, args);
+    if (args.exporting) requirePermission(member, "export");
+    const companies = await Promise.all(statementCompanies.map(async company => {
+      const policy = (await ctx.db.query("statementPolicies").withIndex("by_company", q => q.eq("companyId", company.id)).take(100))
+        .find(row => row.financialAccountId === undefined);
+      const settings = JSON.parse(policy?.settingsJson ?? "{}");
+      return { ...company, legalName: String(settings.legalName ?? ""), shortName: String(settings.zipShortName ?? ""), address: String(settings.legalAddress ?? ""), revision: policy?.revision ?? 0 };
+    }));
+    const groups = await Promise.all([...member.companyIds, "all" as const].map(company => ctx.db.query("statementAddresses")
+      .withIndex("by_companyId", q => q.eq("companyId", company)).take(500)));
+    const contacts = groups.flat().filter(row => !row.financialAccountId || member.accountIds?.includes(row.financialAccountId))
+      .map(({ _creationTime, ...contact }) => contact);
+    return { companies, contacts };
+  },
+});
+
+export const addressOverviewCounterparties = query({
+  args: { ...auth, companyId: statementCompany, financialAccountId: v.optional(v.string()), after: v.string() },
+  returns: v.object({ rows: v.array(v.object({ name: v.string(), description: v.string(), date: v.string(), creationTime: v.number() })), next: v.union(v.string(), v.null()) }),
+  handler: async (ctx, args) => {
+    const member = await addressOverviewOwner(ctx, args);
+    requireScope(member, args);
+    await validateAccount(ctx, args);
+    const rows = [];
+    let after = args.after;
+    for (let count = 0; count < 50; count++) {
+      const first = await ctx.db.query("statementTransactions").withIndex("by_scope_and_counterparty_and_date", q => q.eq("companyId", args.companyId)
+        .eq("financialAccountId", args.financialAccountId).eq("deletedAt", undefined).gt("counterparty", after)).first();
+      if (!first?.counterparty) return { rows, next: null };
+      after = first.counterparty;
+      const latest = await ctx.db.query("statementTransactions").withIndex("by_scope_and_counterparty_and_date", q => q.eq("companyId", args.companyId)
+        .eq("financialAccountId", args.financialAccountId).eq("deletedAt", undefined).eq("counterparty", after)).order("desc").first();
+      if (latest) rows.push({ name: after, description: latest.description, date: latest.date, creationTime: latest._creationTime });
+    }
+    return { rows, next: after };
+  },
+});
+
+async function persistCompanyPolicy(ctx: MutationCtx, actor: string, companyId: Doc<"statementPolicies">["companyId"], financialAccountId: string | undefined, old: Doc<"statementPolicies"> | undefined, settings: object, revision: number) {
+  if ((old?.revision ?? 0) !== revision) throw new ConvexError("Settings changed; reload first");
+  const settingsJson = JSON.stringify(settings);
+  if (settingsJson.length > 20000) throw new ConvexError("Settings too large");
+  const fields = { companyId, financialAccountId, settingsJson, revision: revision + 1, actor, updatedAt: stamp() };
+  const id = old ? (await ctx.db.patch(old._id, fields), old._id) : await ctx.db.insert("statementPolicies", fields);
+  await ctx.db.insert("statementAudit", {
+    actor, entityType: "policy", entityId: id, action: "settings_saved",
+    details: JSON.stringify({ before: old?.settingsJson, after: fields.settingsJson }), createdAt: stamp(),
+  });
+}
+
+export const saveOverviewCompanyAddress = mutation({
+  args: { ...auth, companyId: statementCompany, ...companyAddressFields, revision: v.number() },
+  returns: v.null(),
+  handler: async (ctx, args) => {
+    const member = await addressOverviewOwner(ctx, args);
+    const legalName = args.legalName.trim(), legalAddress = args.address.trim(), zipShortName = args.shortName.trim();
+    if (legalName.length > 250 || legalAddress.length > 2000 || zipShortName.length > 120) throw new ConvexError("Company address details are too long");
+    const old = (await ctx.db.query("statementPolicies").withIndex("by_company", q => q.eq("companyId", args.companyId)).take(100))
+      .find(row => row.financialAccountId === undefined);
+    const settings = JSON.parse(old?.settingsJson ?? "{}");
+    if (settings.salesInvoiceApproved && (!legalName || !legalAddress)) throw new ConvexError("Approved sales invoices require a verified legal name and address");
+    await persistCompanyPolicy(ctx, member.actor, args.companyId, undefined, old, { ...settings, legalName, legalAddress, zipShortName }, args.revision);
+    return null;
+  },
+});
 export const settings = query({
   args: auth,
   returns: v.string(),
@@ -155,30 +237,7 @@ export const savePolicy = mutation({
         .withIndex("by_company", (q) => q.eq("companyId", args.companyId))
         .take(100)
     ).find((p) => p.financialAccountId === args.financialAccountId);
-    if ((old?.revision ?? 0) !== args.revision)
-      throw new ConvexError("Settings changed; reload first");
-    const fields = {
-      companyId: args.companyId,
-      financialAccountId: args.financialAccountId,
-      settingsJson: JSON.stringify(settings),
-      revision: args.revision + 1,
-      actor: member.actor,
-      updatedAt: stamp(),
-    };
-    const id = old
-      ? (await ctx.db.patch(old._id, fields), old._id)
-      : await ctx.db.insert("statementPolicies", fields);
-    await ctx.db.insert("statementAudit", {
-      actor: member.actor,
-      entityType: "policy",
-      entityId: id,
-      action: "settings_saved",
-      details: JSON.stringify({
-        before: old?.settingsJson,
-        after: fields.settingsJson,
-      }),
-      createdAt: stamp(),
-    });
+    await persistCompanyPolicy(ctx, member.actor, args.companyId, args.financialAccountId, old, settings, args.revision);
     return null;
   },
 });

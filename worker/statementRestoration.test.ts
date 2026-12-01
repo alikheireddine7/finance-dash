@@ -67,6 +67,43 @@ async function fixture() {
   return { t, ids };
 }
 
+test("All Addresses requires the owner and safely updates only the company address fields", async () => {
+  const { t } = await fixture();
+  const companyId = "amg-holding" as const;
+  const other = { ...auth, actor: "Ali M" };
+  assert.equal((await t.query(api.statements.bootstrap, auth)).canManageAllAddresses, true);
+  assert.equal((await t.query(api.statements.bootstrap, other)).canManageAllAddresses, false);
+  await assert.rejects(t.query(api.statementWorkspace.addressOverview, other), /Owner access/);
+  await assert.rejects(t.query(api.statementWorkspace.addressOverviewCounterparties, { ...other, companyId, after: "" }), /Owner access/);
+  await t.mutation(api.statementWorkspace.savePolicy, { ...auth, companyId, revision: 0, settingsJson: JSON.stringify({ legalName: "Test issuer", legalAddress: "Old address", senderEmail: "sender@example.test", notes: "Keep this note", salesInvoiceApproved: true }) });
+  const change = { ...auth, companyId, revision: 1, legalName: "Test issuer", shortName: "Test short name", address: "New address" };
+  await assert.rejects(t.mutation(api.statementWorkspace.saveOverviewCompanyAddress, { ...change, ...other }), /Owner access/);
+  await t.mutation(api.statementWorkspace.saveOverviewCompanyAddress, change);
+  await assert.rejects(t.mutation(api.statementWorkspace.saveOverviewCompanyAddress, change), /Settings changed/);
+  const overview = await t.query(api.statementWorkspace.addressOverview, { ...auth, exporting: true });
+  assert.equal(overview.companies.find(row => row.id === companyId)?.address, "New address");
+  const settings = JSON.parse(await t.query(api.statementWorkspace.settings, auth));
+  const policy = JSON.parse(settings.policies.find((row: { companyId: string }) => row.companyId === companyId).settingsJson);
+  assert.deepEqual(policy, { legalName: "Test issuer", legalAddress: "New address", senderEmail: "sender@example.test", notes: "Keep this note", salesInvoiceApproved: true, zipShortName: "Test short name" });
+
+  const scan = (after: string) => t.query(api.statementWorkspace.addressOverviewCounterparties, { ...auth, companyId, after });
+  await t.run(async ctx => {
+    const base = { companyId, source: "Test", amountMinor: "100", currency: "EUR", direction: "out" as const, status: "pending" as const, origin: "manual" as const, documentIds: [], reviewReasons: [], revision: 1, createdAt: "2026-09-01", updatedAt: "2026-09-01", createdBy: "Ali" };
+    for (let index = 0; index < 51; index++) {
+      const name = `Counterparty ${String(index).padStart(2, "0")}`;
+      await ctx.db.insert("statementTransactions", { ...base, date: "2026-09-01", description: "Original", counterparty: name, candidateKey: name, intakeKey: name });
+    }
+    await ctx.db.insert("statementTransactions", { ...base, date: "2026-10-01", description: "Latest", counterparty: "Counterparty 00", candidateKey: "latest", intakeKey: "latest" });
+    await ctx.db.insert("statementTransactions", { ...base, date: "2026-11-01", description: "Trashed", counterparty: "Counterparty 00", candidateKey: "trash", intakeKey: "trash", deletedAt: "2026-11-02" });
+  });
+  const first = await scan("");
+  assert.equal(first.rows.length, 50);
+  assert.equal(first.rows[0].description, "Latest");
+  const last = await scan(first.next!);
+  assert.deepEqual(last.rows.map(row => row.name), ["Counterparty 50"]);
+  assert.equal(last.next, null);
+});
+
 test("weekly reminders deliver once per Beirut week to authorized members and pause without changing read state", async () => {
   const { t } = await fixture();
   const other = { ...auth, actor: "Alaa" }, colleague = { ...auth, actor: "Ali M" };

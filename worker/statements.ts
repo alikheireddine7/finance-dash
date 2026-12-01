@@ -300,6 +300,22 @@ export async function handleStatementApi(request: Request, env: StatementEnv, se
       const stored=JSON.parse(await convex.query(api.statements.contactReferenceFile,{...credentials,id:referenceFile[1] as Id<"statementContactReferences">})),response=await fetch(stored.url,{signal:AbortSignal.timeout(30000)});
       if(!response.ok)throw new Error("Reference unavailable");return new Response(response.body,{headers:{"Content-Type":stored.contentType,"Content-Disposition":`inline; filename*=UTF-8''${encodeURIComponent(stored.fileName)}`,"Cache-Control":"private, no-store","Content-Security-Policy":"sandbox; default-src 'none'","X-Content-Type-Options":"nosniff"}});
     }
+    if (route === "/address-overview" && request.method === "GET") return json(await convex.query(api.statementWorkspace.addressOverview, { ...credentials, exporting: url.searchParams.get("export") === "1" }));
+    if (route === "/address-overview/counterparties" && request.method === "GET") {
+      const companyId = company(url.searchParams.get("companyId")), after = url.searchParams.get("after") ?? "";
+      if (!companyId || after.length > 500) throw new Error("Invalid counterparty page");
+      return json(await convex.query(api.statementWorkspace.addressOverviewCounterparties, {
+        ...credentials, companyId, financialAccountId: url.searchParams.get("financialAccountId") || undefined,
+        after,
+      }));
+    }
+    if (route === "/address-overview/company" && request.method === "PATCH") {
+      const input = await body(request), companyId = company(input.companyId);
+      if (!companyId || !Number.isSafeInteger(input.revision) || Number(input.revision) < 0) throw new Error("Choose the current company address");
+      return json(await convex.mutation(api.statementWorkspace.saveOverviewCompanyAddress, { ...credentials, companyId,
+        legalName: string(input.legalName, 250), address: string(input.address, 2000), shortName: string(input.shortName, 120), revision: Number(input.revision),
+      }));
+    }
     if (["/address-book","/address-book/export"].includes(route) && request.method === "GET") return json(await convex.query(api.statements.listAddresses, {...credentials,exporting:route.endsWith("/export")}));
     const address = /^\/address-book\/([a-zA-Z0-9]+)$/.exec(route);
     if ((route === "/address-book" && request.method === "POST") || (address && request.method === "PATCH")) {

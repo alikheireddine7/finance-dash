@@ -102,7 +102,7 @@ export interface StatementList {
   transactions: StatementTransaction[]; total: number; hasMore: boolean; offset: number; truncated: boolean;
   totals: Array<{ currency: string; inMinor: string; outMinor: string }>;
 }
-export interface StatementBootstrap { accounts:Array<{id:string;companyId:StatementCompanyId;name:string;provider:string;historical:boolean;verified:boolean}>; companies: Array<{ id: StatementCompanyId; name: string }>; cards: StatementCard[]; actor: StatementActor; canManage: boolean; permissions:string[]; accountIds:string[]; inbox: string }
+export interface StatementBootstrap { accounts:Array<{id:string;companyId:StatementCompanyId;name:string;provider:string;historical:boolean;verified:boolean}>; companies: Array<{ id: StatementCompanyId; name: string }>; cards: StatementCard[]; actor: StatementActor; canManage: boolean; canManageAllAddresses: boolean; permissions:string[]; accountIds:string[]; inbox: string }
 export interface StatementAddress { _id: string; financialAccountId?:string; companyId: StatementCompanyId | "all"; name: string; email?: string; notes: string; addressLine1?: string; addressLine2?: string; city?: string; postalCode?: string; country?: string; invoiceName?: string; vat?: string; description?: string; aliases?: string[]; reviewNote?: string }
 export interface StatementAudit { _id: string; entityType: string; entityId: string; actor: string; action: string; details: string; createdAt: string }
 export interface StatementSender { _id: string; email: string; actor: StatementActor }

@@ -85,3 +85,7 @@ export function fullStatementManagement(
       statementAccounts.every((a) => member.accountIds?.includes(a.id)),
   );
 }
+
+export function canManageStatementAddressOverview(member: Doc<"statementMembers">) {
+  return member.actor === "Ali" && fullStatementManagement(member) && Boolean(member.permissions?.includes("contacts"));
+}

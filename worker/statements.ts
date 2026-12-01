@@ -123,7 +123,18 @@ export async function handleStatementApi(request: Request, env: StatementEnv, se
     if (route === "/merchants" && request.method === "GET") return json(JSON.parse(await convex.query(api.statementIntelligence.list, credentials)));
     const merchant = /^\/merchants\/([a-zA-Z0-9]+)$/.exec(route);
     if (merchant && request.method === "POST") { const input = await body(request); if (!["approve","discard","research"].includes(String(input.decision))) throw new Error("Invalid review action"); return json(await convex.mutation(api.statementIntelligence.review, { ...credentials, id: merchant[1] as Id<"statementMerchants">, decision: input.decision as "approve"|"discard"|"research", approvedJson: input.profile ? JSON.stringify(input.profile) : undefined, aliases: input.aliases as string[] | undefined })); }
-    if (route === "/notifications" && request.method === "GET") return json(JSON.parse(await convex.query(api.statementWorkspace.notifications, credentials)));
+    if (route === "/notifications" && request.method === "GET") return json(JSON.parse(await convex.query(api.statementWorkspace.notifications, { ...credentials, dueOnly: url.searchParams.get("due") === "1" })));
+    if (route === "/weekly-reminders" && request.method === "GET") return json(await convex.query(api.statementWorkspace.weeklyReminders, credentials));
+    if (route === "/weekly-reminders" && request.method === "POST") {
+      const input = await body(request), companyId = company(input.companyId);
+      if (!companyId || typeof input.active !== "boolean") throw new Error("Choose a workspace and reminder status");
+      return json(await convex.mutation(api.statementWorkspace.saveWeeklyReminder, {
+        ...credentials, companyId, financialAccountId: typeof input.financialAccountId === "string" ? string(input.financialAccountId, 80) : undefined,
+        id: typeof input.id === "string" ? string(input.id, 100) as Id<"statementWeeklyReminders"> : undefined,
+        revision: typeof input.revision === "number" ? input.revision : undefined,
+        weekday: Number(input.weekday), time: string(input.time, 5), message: string(input.message, 500), active: input.active,
+      }));
+    }
     if (route === "/reminders" && request.method === "POST") { const input = await body(request); return json(await convex.mutation(api.statementWorkspace.remind, { ...credentials, transactionId: input.transactionId as Id<"statementTransactions">, dueAt: Number(input.dueAt), message: string(input.message,500) })); }
     const notification = /^\/notifications\/([a-zA-Z0-9]+)$/.exec(route); if (notification && request.method === "POST") return json(await convex.mutation(api.statementWorkspace.readNotification, { ...credentials, id: notification[1] as Id<"statementNotifications"> }));
     if (route === "/bootstrap" && request.method === "GET") return json(await convex.query(api.statements.bootstrap, credentials));

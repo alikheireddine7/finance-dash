@@ -14,6 +14,7 @@ import {
   statementAccounts,
   statementIdentity,
 } from "../shared/statements";
+import { latestStatementWeeklyReminder, nextStatementWeeklyReminder } from "../shared/statementReminderSchedule";
 const auth = { serviceToken: v.string(), actor: v.string() };
 const stamp = () => new Date().toISOString();
 export const settings = query({
@@ -233,16 +234,96 @@ export const saveMember = mutation({
   },
 });
 export const notifications = query({
-  args: auth,
+  args: { ...auth, dueOnly: v.optional(v.boolean()) },
   returns: v.string(),
   handler: async (ctx, args) => {
     const member = await statementMember(ctx, args, "reminders");
     const rows = await ctx.db
       .query("statementNotifications")
-      .withIndex("by_actor_due", (q) => q.eq("actor", member.actor))
+      .withIndex("by_actor_due", q => args.dueOnly ? q.eq("actor", member.actor).lte("dueAt", Date.now()) : q.eq("actor", member.actor))
       .order("desc")
       .take(200);
     return JSON.stringify(rows.filter((r) => canReadScope(member, r)));
+  },
+});
+const weeklyReminderFields = {
+  companyId: statementCompany, financialAccountId: v.optional(v.string()), weekday: v.number(),
+  time: v.string(), message: v.string(), active: v.boolean(),
+};
+
+export const weeklyReminders = query({
+  args: auth,
+  returns: v.array(v.object({
+    id: v.id("statementWeeklyReminders"), ...weeklyReminderFields, nextDueAt: v.optional(v.number()), revision: v.number(),
+  })),
+  handler: async (ctx, args) => {
+    const member = await statementMember(ctx, args, "reminders");
+    const groups = await Promise.all(member.companyIds.map(company => ctx.db.query("statementWeeklyReminders")
+      .withIndex("by_companyId", q => q.eq("companyId", company)).take(200)));
+    return groups.flat().filter(row => canReadScope(member, row)).map(({ _id, _creationTime, lastDueAt, ...row }) => ({ id: _id, ...row }));
+  },
+});
+
+export const saveWeeklyReminder = mutation({
+  args: { ...auth, ...weeklyReminderFields, id: v.optional(v.id("statementWeeklyReminders")), revision: v.optional(v.number()) },
+  returns: v.id("statementWeeklyReminders"),
+  handler: async (ctx, args) => {
+    const member = await statementMember(ctx, args, "reminders");
+    requireScope(member, args);
+    await validateAccount(ctx, args);
+    const message = args.message.trim();
+    if (!message || message.length > 500 || !Number.isInteger(args.weekday) || args.weekday < 1 || args.weekday > 7 || !/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(args.time))
+      throw new ConvexError("Enter a message, weekday and valid Beirut time");
+    const previous = args.id ? await ctx.db.get(args.id) : null;
+    if (args.id && !previous) throw new ConvexError("Weekly reminder not found");
+    if (previous) {
+      requireScope(member, previous);
+      if (previous.revision !== args.revision) throw new ConvexError("Weekly reminder changed. Reload it before saving.");
+      if (previous.companyId !== args.companyId || previous.financialAccountId !== args.financialAccountId)
+        throw new ConvexError("A saved reminder must stay in its original workspace");
+    } else {
+      const existing = await ctx.db.query("statementWeeklyReminders").withIndex("by_companyId", q => q.eq("companyId", args.companyId)).take(200);
+      if (existing.length === 200) throw new ConvexError("Weekly reminder limit reached for this company");
+    }
+    const unchanged = previous?.active && previous.weekday === args.weekday && previous.time === args.time;
+    const nextDueAt = !args.active ? undefined : unchanged ? previous.nextDueAt
+      : nextStatementWeeklyReminder(args.weekday, args.time, Date.now(), previous?.lastDueAt);
+    const fields = {
+      companyId: args.companyId, financialAccountId: args.financialAccountId, weekday: args.weekday, time: args.time,
+      message, active: args.active, nextDueAt, revision: (previous?.revision ?? 0) + 1,
+    };
+    if (!previous) return ctx.db.insert("statementWeeklyReminders", fields);
+    await ctx.db.patch(previous._id, fields);
+    return previous._id;
+  },
+});
+
+export const deliverWeeklyReminders = internalMutation({
+  args: { now: v.optional(v.number()) },
+  returns: v.number(),
+  handler: async (ctx, args) => {
+    const now = args.now ?? Date.now();
+    const schedules = await ctx.db.query("statementWeeklyReminders")
+      .withIndex("by_active_and_nextDueAt", q => q.eq("active", true).gt("nextDueAt", undefined).lte("nextDueAt", now)).take(100);
+    if (!schedules.length) return 0;
+    const members = (await ctx.db.query("statementMembers").take(100))
+      .filter(member => member.permissions?.includes("view") && member.permissions?.includes("reminders"));
+    let delivered = 0;
+    for (const schedule of schedules) {
+      const dueAt = latestStatementWeeklyReminder(schedule.weekday, schedule.time, now);
+      for (const member of members) {
+        if (!canReadScope(member, schedule)) continue;
+        await ctx.db.insert("statementNotifications", {
+          actor: member.actor, companyId: schedule.companyId, financialAccountId: schedule.financialAccountId,
+          message: schedule.message, dueAt, createdAt: now,
+        });
+        delivered++;
+      }
+      await ctx.db.patch(schedule._id, {
+        lastDueAt: dueAt, nextDueAt: nextStatementWeeklyReminder(schedule.weekday, schedule.time, now, dueAt),
+      });
+    }
+    return delivered;
   },
 });
 export const remind = mutation({

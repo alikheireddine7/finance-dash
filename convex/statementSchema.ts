@@ -53,6 +53,11 @@ export const statementTables = {
   statementAccounts: defineTable({ key: v.string(), companyId: statementCompany, name: v.string(), provider: v.string(), historical: v.boolean(), verified: v.boolean(), notes: v.string(), settingsJson: v.string() }).index("by_key", ["key"]).index("by_companyId", ["companyId"]),
   statementPolicies: defineTable({ companyId: statementCompany, financialAccountId: v.optional(v.string()), settingsJson: v.string(), revision: v.number(), actor: v.string(), updatedAt: v.string() }).index("by_company", ["companyId"]),
   statementNotifications: defineTable({ actor: v.string(), transactionId: v.optional(v.id("statementTransactions")), companyId: statementCompany, financialAccountId: v.optional(v.string()), message: v.string(), dueAt: v.number(), readAt: v.optional(v.number()), createdAt: v.number() }).index("by_actor_due", ["actor", "dueAt"]),
+  statementWeeklyReminders: defineTable({
+    companyId: statementCompany, financialAccountId: v.optional(v.string()), weekday: v.number(),
+    time: v.string(), message: v.string(), active: v.boolean(), nextDueAt: v.optional(v.number()),
+    lastDueAt: v.optional(v.number()), revision: v.number(),
+  }).index("by_companyId", ["companyId"]).index("by_active_and_nextDueAt", ["active", "nextDueAt"]),
   statementConfiguration: defineTable({ key: v.string(), initializedAt: v.string() }).index("by_key", ["key"]),
   statementMembers: defineTable({ actor: statementActor, companyIds: v.array(statementCompany), manage: v.boolean(), accountIds: v.optional(v.array(v.string())), permissions: v.optional(v.array(v.string())) }).index("by_actor", ["actor"]),
   statementCards: defineTable(statementCardFields).index("by_companyId", ["companyId"]).index("by_lastFour", ["lastFour"]),

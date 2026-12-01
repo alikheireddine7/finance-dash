@@ -13,6 +13,18 @@
 .statement-brand strong { display: block; font-size: 17px; font-weight: 650; letter-spacing: -.5px; }
 .statement-brand div > span { color: var(--app-muted); font-size: 11px; }
 .statement-topbar-actions { gap: 22px; }
+.statement-bell { position: relative; flex: none; }
+.statement-bell > span { position: absolute; top: -1px; right: -4px; min-width: 16px; padding: 0 4px; border-radius: 9px; background: var(--primary); color: var(--primary-foreground); font-size: 10px; line-height: 16px; text-align: center; }
+.statement-bell-positioner { z-index: 50; }
+.statement-bell-popup { width: min(360px, calc(100vw - 24px)); max-height: min(440px, var(--available-height, 440px)); overflow: auto; background: var(--popover); color: var(--popover-foreground); border: 1px solid var(--border); border-radius: 10px; box-shadow: 0 8px 24px #0002; }
+.statement-bell-heading, .statement-bell-popup li, .statement-weekly-list li { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 12px 16px; }
+.statement-bell-heading h2 { margin: 0; font-size: 14px; font-weight: 650; }
+.statement-bell-popup ul, .statement-weekly-list { padding: 0; margin: 0; list-style: none; }
+.statement-bell-popup li, .statement-weekly-list li { border-top: 1px solid var(--border); }
+.statement-bell-popup li > div, .statement-weekly-list li > div:first-child { min-width: 0; overflow-wrap: anywhere; }
+.statement-bell-popup li > button { flex: none; }
+.statement-bell-popup time, .statement-weekly-list small { display: block; color: var(--muted-foreground); margin-top: 3px; font-size: 12px; }
+.statement-bell-popup > p { padding: 0 16px 14px; margin: 0; }
 .statement-inbox { border: 0; background: transparent; color: var(--app-muted); padding: 0; font-size: 11px; cursor: pointer; }
 .statement-finance-link { color: var(--ink); font-size: 12px; text-decoration: none; }
 .statement-user { border-left: 1px solid var(--line); padding-left: 20px; font-weight: 600; white-space: nowrap; }

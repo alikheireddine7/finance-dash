@@ -2,6 +2,7 @@ import { expect, test, type Page } from "@playwright/test";
 import { readFile } from "node:fs/promises";
 import { unzipSync } from "fflate";
 import { statementDemoAccounts } from "../../scripts/statement-demo-data";
+import { statementReminderTimeZone } from "../../shared/statementReminderSchedule";
 import { statementContext } from "../../shared/statements";
 
 test.beforeEach(async ({ page }) => {
@@ -9,6 +10,50 @@ test.beforeEach(async ({ page }) => {
     const url = new URL(route.request().url());
     return url.hostname === "127.0.0.1" || url.protocol === "data:" ? route.continue() : route.abort();
   });
+});
+
+test("a weekly Beirut reminder appears on the Bell when it is due and can be read, edited and paused", async ({ page }) => {
+  test.setTimeout(125_000);
+  await page.goto("/statements?company=amg-holding");
+  const bell = page.getByRole("button", { name: /^Notifications/ });
+  await bell.click();
+  await page.getByRole("button", { name: "Manage reminders", exact: true }).click();
+  const schedules = page.getByRole("region", { name: "Weekly reminders", exact: true });
+  await schedules.getByRole("button", { name: "Add weekly reminder", exact: true }).click();
+
+  const dueAt = Math.ceil((Date.now() + 15_000) / 60_000) * 60_000;
+  const clock = new Intl.DateTimeFormat("en-GB", { timeZone: statementReminderTimeZone, weekday: "long", hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
+  const parts = Object.fromEntries(clock.formatToParts(dueAt).map(({ type, value }) => [type, value]));
+  const time = `${parts.hour}:${parts.minute}`;
+  const message = "Weekly demo · Check Pending transactions";
+  const editor = page.getByRole("dialog", { name: "Add weekly reminder", exact: true });
+  await editor.getByLabel("Day", { exact: true }).click();
+  await page.getByRole("option", { name: parts.weekday, exact: true }).click();
+  await editor.getByLabel("Time (Beirut)", { exact: true }).fill(time);
+  await editor.getByLabel("Reminder message", { exact: true }).fill(message);
+  await editor.getByRole("button", { name: "Save weekly reminder", exact: true }).click();
+  const scheduleRow = schedules.getByRole("listitem").filter({ hasText: message });
+  await expect(scheduleRow).toContainText(`${parts.weekday} ${time} Beirut`);
+  const dueNow = async () => (await (await page.request.get("/api/statements/notifications?due=1")).json()).filter((row: { message: string }) => row.message === message);
+  expect(await dueNow()).toHaveLength(0);
+  await expect(bell).toHaveAccessibleName("Notifications, 1 unread", { timeout: 108_000 });
+  await bell.click();
+  const notice = page.getByRole("dialog", { name: "Notifications", exact: true }).getByRole("listitem").filter({ hasText: message });
+  await expect(notice.locator("time")).toHaveAttribute("datetime", new Date(dueAt).toISOString());
+  await notice.getByRole("button", { name: "Mark as read", exact: true }).click();
+  await expect(bell).toHaveAccessibleName("Notifications");
+  expect(await dueNow()).toHaveLength(1);
+  await page.keyboard.press("Escape");
+
+  await scheduleRow.getByRole("button", { name: "Edit", exact: true }).click();
+  const editing = page.getByRole("dialog", { name: "Edit weekly reminder", exact: true });
+  await editing.getByLabel("Time (Beirut)", { exact: true }).fill("09:30");
+  await editing.getByRole("button", { name: "Save weekly reminder", exact: true }).click();
+  await expect(scheduleRow).toContainText("09:30 Beirut");
+  await scheduleRow.getByRole("button", { name: "Pause", exact: true }).click();
+  await expect(scheduleRow).toContainText("Paused");
+  await scheduleRow.getByRole("button", { name: "Resume", exact: true }).click();
+  await expect(scheduleRow).not.toContainText("Paused");
 });
 
 test("one month ZIP includes every saved file in the company regardless of library filters", async ({ page }, testInfo) => {

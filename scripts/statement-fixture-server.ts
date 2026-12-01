@@ -6,7 +6,7 @@ import { makeFunctionReference } from "convex/server";
 import { createServer } from "vite";
 import { chromium } from "@playwright/test";
 import schema from "../convex/schema";
-import { api } from "../convex/_generated/api";
+import { api, internal } from "../convex/_generated/api";
 import type { Id } from "../convex/_generated/dataModel";
 import { statementCompanies, statementAccounts, statementContext } from "../shared/statements";
 import { handleStatementApi, type StatementEnv } from "../worker/statements";
@@ -368,8 +368,14 @@ const vite = await createServer({
   },
 });
 await vite.listen();
+// The lightweight local database has no cron runner. Invoke the real due-reminder mutation for browser tests.
+const reminderTicker = setInterval(() => {
+  void database(() => t.mutation(internal.statementWorkspace.deliverWeeklyReminders, {}))
+    .catch(error => console.error("Fixture reminders could not be delivered", error));
+}, 1_000);
 console.log(`Isolated synthetic Statements (${demoProfile ? "demo" : "regression"}): ${fixtureOrigin}/statements`);
 process.on("SIGTERM", () => {
+  clearInterval(reminderTicker);
   void Promise.all([vite.close(), browser.close()]).then(() =>
     server.close(() => process.exit(0)),
   );

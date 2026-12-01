@@ -67,6 +67,40 @@ async function fixture() {
   return { t, ids };
 }
 
+test("weekly reminders deliver once per Beirut week to authorized members and pause without changing read state", async () => {
+  const { t } = await fixture();
+  const other = { ...auth, actor: "Alaa" }, colleague = { ...auth, actor: "Ali M" };
+  await t.run(async ctx => {
+    const member = await ctx.db.query("statementMembers").withIndex("by_actor", q => q.eq("actor", "Alaa")).unique();
+    await ctx.db.patch(member!._id, { companyIds: ["artec"] });
+  });
+  const reminder = { companyId: "amg-holding" as const, weekday: 7, time: "09:15", message: "Weekly review", active: true };
+  await assert.rejects(t.mutation(api.statementWorkspace.saveWeeklyReminder, { ...other, ...reminder }), /Company or financial account access required/);
+  const id = await t.mutation(api.statementWorkspace.saveWeeklyReminder, { ...auth, ...reminder });
+  assert.deepEqual(await t.query(api.statementWorkspace.weeklyReminders, other), []);
+  const first = Date.parse("2026-03-22T07:15:00Z"), second = Date.parse("2026-03-29T06:15:00Z");
+  await t.run(ctx => ctx.db.patch(id, { nextDueAt: first }));
+  const deliver = (now: number) => t.mutation(internal.statementWorkspace.deliverWeeklyReminders, { now });
+  const notices = async (actor = auth) => JSON.parse(await t.query(api.statementWorkspace.notifications, actor)) as Array<{ _id: string; dueAt: number; readAt?: number }>;
+  assert.equal(await deliver(first - 1), 0);
+  assert.equal(await deliver(first), 2);
+  assert.equal(await deliver(first + 1), 0);
+  const [firstAlert] = await notices();
+  await t.mutation(api.statementWorkspace.readNotification, { ...auth, id: firstAlert._id as import("../convex/_generated/dataModel").Id<"statementNotifications"> });
+  assert.ok((await notices())[0].readAt);
+  assert.equal((await notices(colleague))[0].readAt, undefined);
+  assert.deepEqual(await notices(other), []);
+  assert.equal((await t.query(api.statementWorkspace.weeklyReminders, auth))[0].nextDueAt, second);
+  assert.equal(await deliver(second), 2);
+  assert.deepEqual((await notices()).map(row => row.dueAt), [second, first]);
+  await t.mutation(api.statementWorkspace.saveWeeklyReminder, { ...auth, ...reminder, id, revision: 1, active: false });
+  assert.equal(await deliver(second + 8 * 24 * 60 * 60_000), 0);
+  await assert.rejects(t.mutation(api.statementWorkspace.saveWeeklyReminder, { ...auth, ...reminder, id, revision: 1 }), /Weekly reminder changed/);
+  const [paused] = await t.query(api.statementWorkspace.weeklyReminders, auth);
+  assert.equal(paused.active, false);
+  assert.equal(paused.nextDueAt, undefined);
+});
+
 test("named card filters respect the saved company, account and source mapping", async () => {
   const { t } = await fixture();
   await t.mutation(api.statements.saveCard, {

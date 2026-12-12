@@ -8,16 +8,16 @@ import { ConvexHttpClient } from "convex/browser";
 import { api, internal } from "../convex/_generated/api";
 import { internalAction } from "../convex/_generated/server";
 import schema from "../convex/schema";
+import { owner as ownerValue } from "../convex/ownerReviewSchema";
 import { buildManagementReport } from "../shared/managementReport";
 import { syntheticManagementReportSheets } from "../shared/testFixtures/managementReport";
 import { canPublishPeriod, needsOwnerReview, owners, ownerForLogin, reviewStatus } from "../shared/ownerReview";
 import { dashboardHomePage, dashboardPageAllowed, ownerReviewAccess } from "../shared/dashboardAccess";
-import { handleOwnerReview, sendOwnerReviewEmail } from "./ownerReview";
+import { handleOwnerReview, sendOwnerReviewEmail, sendOwnerReviewTest } from "./ownerReview";
 
 const auth = { serviceToken: "owner-review-test-token" };
 process.env.CONVEX_SERVICE_TOKEN = auth.serviceToken;
 const period = "2026-05-31";
-const ownerValue = v.union(v.literal("Amin"), v.literal("Sanjin"), v.literal("Ben"));
 const modules = {
   "../convex/_generated/server.ts": () => import("../convex/_generated/server"),
   "../convex/ownerReviews.ts": () => import("../convex/ownerReviews"),
@@ -26,7 +26,7 @@ const modules = {
   }) })
 };
 
-test("publication pins the import, redacts unrelated data, requires three distinct approvals, and preserves revision history", async context => {
+test("publication pins the import, scopes partner data, and counts Ishan's approval when invited", async context => {
   context.mock.timers.enable({ apis: ["setTimeout"] });
   const t = convexTest(schema, modules);
   const { dashboard, bankEntries } = buildManagementReport(syntheticManagementReportSheets(), { asOf: period, importedAt: "2026-06-01" });
@@ -43,7 +43,7 @@ test("publication pins the import, redacts unrelated data, requires three distin
   for (const owner of owners) {
     const result = await t.query(api.ownerReviews.report, { ...auth, id: draft, owner });
     assert.equal(result.review, null);
-    assert.equal(result.report.balance, owner === "Amin" ? 200 : null);
+    assert.equal(result.report.balance, owner === "Amin" ? 200 : owner === "Ishan" ? 100 : null);
   }
   const draftLedger = await t.query(api.ownerReviews.transactions, { ...auth, id: draft, cursor: null });
   assert.equal(draftLedger.rows.length, 2);
@@ -51,23 +51,50 @@ test("publication pins the import, redacts unrelated data, requires three distin
   await assert.rejects(t.query(api.ownerReviews.report, { ...auth, id: { ...draft, period: "2026-06-30" }, owner: "Amin" }));
   await assert.rejects(t.mutation(api.ownerReviews.decide, { ...auth, id: draft.importId as Id<"ownerReviews">, owner: "Amin", state: "approved", comment: "" }));
   assert.deepEqual((await t.query(api.ownerReviews.list, { ...auth, finance: true, cursor: null })).rows, []);
-  const publish = { ...auth, importId: "first", period, actor: "Finance", expectedRevision: 0 };
+  const publish = { ...auth, importId: "first", period, actor: "Finance", expectedRevision: 0, recipients: ["Amin" as const] };
   await assert.rejects(t.mutation(api.ownerReviews.publish, publish), /email/);
   const addresses = { Amin: "amin@example.com", Sanjin: "sanjin@example.com", Ben: "ben@example.com" };
   await t.mutation(api.ownerReviews.saveContacts, { ...auth, addresses });
   await assert.rejects(t.mutation(api.ownerReviews.publish, { ...publish, period: "2026-10-31" }));
+  await assert.rejects(t.mutation(api.ownerReviews.publish, { ...publish, recipients: [] }), /Select at least one/);
   const id = await t.mutation(api.ownerReviews.publish, publish);
+  await assert.rejects(t.mutation(api.ownerReviews.invite, { ...auth, id, recipients: ["Ben", "Ishan"] }), /email address for Ishan/);
+  await assert.rejects(t.mutation(api.ownerReviews.saveContacts, { ...auth, addresses: { Ishan: addresses.Ben } }), /separate email/);
+  const ishanEmail = "ishan@example.com";
+  await t.mutation(api.ownerReviews.saveContacts, { ...auth, addresses: { Ishan: ishanEmail } });
+  assert.deepEqual(await t.query(api.ownerReviews.contacts, auth), { ...addresses, Ishan: ishanEmail });
   assert.equal(await t.mutation(api.ownerReviews.publish, publish), id);
   const first = await t.query(api.ownerReviews.report, { ...auth, id, owner: "Amin" });
   assert.equal(first.report.balance, 200);
   assert.equal(first.report.units.find((u: { id: string }) => u.id === "acp")?.metrics[0].value, 30);
   assert.ok(first.review);
   assert.equal(first.review.mail, undefined);
+  assert.deepEqual(first.review.invitedOwners, ["Amin"]);
+  assert.equal(needsOwnerReview(first.review, "Sanjin"), false);
+  await assert.rejects(t.mutation(api.ownerReviews.decide, { ...auth, id, owner: "Ben", state: "approved", comment: "" }), /not invited/);
+  const scheduledOwners = async () => (await t.run(ctx => ctx.db.system.query("_scheduled_functions").take(25)))
+    .filter(job => job.name === "ownerReviewMail:deliver").map(job => job.args[0].owner).sort();
+  assert.deepEqual(await scheduledOwners(), ["Amin"]);
   assert.doesNotMatch(JSON.stringify(first), /Ishan|@example|SECRET_REFERENCE/);
   const ledger = await t.query(api.ownerReviews.transactions, { ...auth, id, cursor: null });
   assert.equal(ledger.rows.length, 2);
   assert.doesNotMatch(JSON.stringify(ledger), /POST_CLOSE|SECRET_|reference|userName/);
-  for (const owner of owners) {
+  await t.mutation(api.ownerReviews.decide, { ...auth, id, owner: "Amin", state: "approved", comment: "" });
+  const firstMail = { id, owner: "Amin" as const, attempt: 1 };
+  assert.equal((await t.mutation(internal.ownerReviews.claimMail, firstMail))?.email, addresses.Amin);
+  await t.mutation(internal.ownerReviews.finishMail, { ...firstMail, state: "sent", error: "" });
+  await addImport("revised", "2026-06-02");
+  const originalSigners = ["Amin", "Sanjin", "Ben"] as const;
+  const invite = { ...auth, id, recipients: [...originalSigners, "Ben" as const] };
+  const added = await Promise.all([t.mutation(api.ownerReviews.invite, invite), t.mutation(api.ownerReviews.invite, invite)]);
+  assert.deepEqual(added.flat().sort(), ["Ben", "Sanjin"]);
+  assert.deepEqual(await scheduledOwners(), ["Amin", "Ben", "Sanjin"]);
+  const { rows } = await t.query(api.ownerReviews.list, { ...auth, cursor: null, finance: true });
+  assert.equal(rows.length, 1);
+  assert.deepEqual([rows[0].id, rows[0].revision, rows[0].importId], [id, 1, "first"]);
+  assert.deepEqual(rows[0].decisions.map((d: { owner: string }) => d.owner), ["Amin"]);
+  assert.deepEqual(rows[0].mail?.find(m => m.owner === "Amin"), { owner: "Amin", state: "sent", error: "" });
+  for (const owner of originalSigners) {
     await t.mutation(api.ownerReviews.decide, { ...auth, id, owner, state: "approved", comment: "" });
     const { review } = await t.query(api.ownerReviews.report, { ...auth, id, owner });
     assert.ok(review);
@@ -75,20 +102,34 @@ test("publication pins the import, redacts unrelated data, requires three distin
   }
   await t.mutation(api.ownerReviews.decide, { ...auth, id, owner: "Ben", state: "approved", comment: "" });
   await assert.rejects(t.mutation(api.ownerReviews.decide, { ...auth, id, owner: "Ben", state: "changes", comment: "Edit" }));
-  await addImport("revised", "2026-06-02");
   await assert.rejects(t.query(api.ownerReviews.report, { ...auth, id: draft, owner: "Amin" }), /unavailable/);
   const revised = await t.mutation(api.ownerReviews.publish, { ...publish, importId: "revised", expectedRevision: 1 });
+  await assert.rejects(t.mutation(api.ownerReviews.decide, { ...auth, id: revised, owner: "Ishan", state: "approved", comment: "" }), /not invited/);
+  const revisedInvites = { ...auth, id: revised, recipients: [...owners] };
+  assert.deepEqual(await t.mutation(api.ownerReviews.invite, revisedInvites), ["Sanjin", "Ben", "Ishan"]);
+  assert.deepEqual(await t.mutation(api.ownerReviews.invite, revisedInvites), []);
+  assert.equal((await t.mutation(internal.ownerReviews.claimMail, { id: revised, owner: "Ishan", attempt: 1 }))?.email, ishanEmail);
+  const { review: fourPartnerReview } = await t.query(api.ownerReviews.report, { ...auth, id: revised, owner: "Ishan" });
+  assert.ok(fourPartnerReview && needsOwnerReview(fourPartnerReview, "Ishan"));
+  const threeApprovals = originalSigners.map(owner => ({ owner, state: "approved" as const, comment: "", at: 1 }));
+  assert.equal(reviewStatus({ ...fourPartnerReview, decisions: threeApprovals }), "Awaiting approval");
+  await t.mutation(api.ownerReviews.decide, { ...auth, id: revised, owner: "Ishan", state: "approved", comment: "" });
+  const { review: ishanSigned } = await t.query(api.ownerReviews.report, { ...auth, id: revised, owner: "Ishan" });
+  assert.ok(ishanSigned);
+  assert.equal(reviewStatus({ ...ishanSigned, decisions: [...threeApprovals, ...ishanSigned.decisions] }), "Signed off");
+  await assert.rejects(t.mutation(api.ownerReviews.invite, invite), /current report/);
   await assert.rejects(t.mutation(api.ownerReviews.decide, { ...auth, id, owner: "Amin", state: "approved", comment: "" }), /newer/);
   await assert.rejects(t.mutation(api.ownerReviews.decide, { ...auth, id: revised, owner: "Ben", state: "changes", comment: " " }));
   await t.mutation(api.ownerReviews.decide, { ...auth, id: revised, owner: "Sanjin", state: "changes", comment: "Please reconcile subscriptions." });
   const finance = await t.query(api.ownerReviews.list, { ...auth, finance: true, cursor: null });
-  assert.equal(finance.rows[0].decisions.length, 1);
+  assert.equal(finance.rows[0].decisions.length, 2);
   assert.equal(reviewStatus(finance.rows[0]), "Changes requested");
   assert.equal(finance.rows[1].decisions.length, 3);
   const mail = { id: revised, owner: "Amin" as const, attempt: 1 };
   assert.equal((await t.mutation(internal.ownerReviews.claimMail, mail))?.email, addresses.Amin);
   assert.equal(await t.mutation(internal.ownerReviews.claimMail, mail), null);
   await t.mutation(internal.ownerReviews.finishMail, { ...mail, state: "failed", error: "Unavailable" });
+  assert.deepEqual(await t.mutation(api.ownerReviews.invite, { ...auth, id: revised, recipients: ["Amin"] }), []);
   await t.mutation(api.ownerReviews.retryEmail, { ...auth, id: revised, owner: "Amin" });
   assert.equal(await t.mutation(internal.ownerReviews.claimMail, mail), null);
   assert.equal((await t.mutation(internal.ownerReviews.claimMail, { ...mail, attempt: 2 }))?.email, addresses.Amin);
@@ -101,15 +142,23 @@ test("owner access and decisions use the authenticated login across configured a
   assert.equal(ownerReviewAccess(new Request("https://finance.example/api/dashboard")), false);
   const env = { CONVEX_URL: "https://fixture.convex.cloud", CONVEX_SERVICE_TOKEN: auth.serviceToken };
   const route = (name: string, data: unknown) => new Request("https://finance.example/api/monthly-review/" + name, { method: "POST", body: JSON.stringify(data) });
-  const calls: { owner: string }[] = [];
+  const calls: { owner?: string; recipients?: string[] }[] = [];
   t.mock.method(ConvexHttpClient.prototype, "mutation", async (_fn: unknown, input: { owner: string }) => { calls.push(input); return null; });
-  for (const username of ["Amin", "Sani", "Sanjin", "Beno", "Ben"]) {
+  for (const username of ["Amin", "Sani", "Sanjin", "Beno", "Ben", "Ishan"]) {
     const session = { role: "owner" as const, username };
-    assert.equal((await handleOwnerReview(route("decision", { id: "test", owner: "Ishan", state: "approved" }), env, session)).status, 200);
+    assert.equal((await handleOwnerReview(route("decision", { id: "test", owner: "Amin", state: "approved" }), env, session)).status, 200);
     assert.equal(calls.at(-1)?.owner, ownerForLogin(username));
     assert.equal((await handleOwnerReview(route("publish", {}), env, session)).status, 403);
   }
-  assert.equal((await handleOwnerReview(route("decision", {}), env, { role: "administrator", username: "Ali" })).status, 403);
+  const admin = { role: "administrator" as const, username: "Ali" };
+  assert.equal((await handleOwnerReview(route("decision", {}), env, admin)).status, 403);
+  for (const action of ["publish", "invite"]) {
+    assert.equal((await handleOwnerReview(route(action, { recipients: ["Amin"] }), env, { role: "owner", username: "Ben" })).status, 403);
+    for (const recipients of [undefined, [], ["Unknown"]]) assert.equal((await handleOwnerReview(route(action, { recipients }), env, admin)).status, 400);
+    const recipients = action === "publish" ? ["Amin"] : ["Sanjin", "Ben"];
+    assert.equal((await handleOwnerReview(route(action, { id: "review", recipients }), env, admin)).status, 200);
+    assert.deepEqual(calls.at(-1)?.recipients, recipients);
+  }
 });
 
 test("only Ali and Ali M can preview Amin’s imported and published data, with owner-level reads and no review writes", async t => {
@@ -120,6 +169,7 @@ test("only Ali and Ali M can preview Amin’s imported and published data, with 
   const writes = t.mock.method(ConvexHttpClient.prototype, "mutation", async () => null);
   for (const username of ["Ali", " Ali  M "]) {
     const session = { role: "administrator" as const, username };
+    assert.equal(dashboardPageAllowed(session.role, "preview", username), true);
     assert.equal(dashboardPageAllowed(session.role, "amin-preview", username), true);
     assert.equal((await (await handleOwnerReview(request("list"), env, session)).json()).finance, false);
     assert.equal((await (await handleOwnerReview(request("report"), env, session)).json()).owner, "Amin");
@@ -135,6 +185,7 @@ test("only Ali and Ali M can preview Amin’s imported and published data, with 
     { role: "administrator", username: "Alaa" }, { role: "administrator", username: "Ali M2" },
     { role: "finance-operator", username: "Ali" }, { role: "owner", username: "Ben" }
   ] satisfies DashboardSession[]) {
+    assert.equal(dashboardPageAllowed(session.role, "preview", session.username), false);
     assert.equal(dashboardPageAllowed(session.role, "amin-preview", session.username), false);
     assert.equal((await handleOwnerReview(request("report"), env, session)).status, 403);
   }
@@ -151,6 +202,39 @@ test("review emails link to the precise signed-in version and require the proces
   assert.equal((await sendOwnerReviewEmail(request(auth.serviceToken), env)).status, 200);
   assert.match(JSON.stringify(mail), /page=owner&review=review01/);
   assert.match(JSON.stringify(mail), /May 2026 \(version 2\)/);
+});
+
+test("sign-off tests send private previews only to the two configured admins", async () => {
+  const env = { CONVEX_SERVICE_TOKEN: auth.serviceToken, CONVEX_URL: "https://fixture.convex.cloud", TELEGRAM_BOT_TOKEN: "test",
+    TELEGRAM_AUTH_USERS_JSON: JSON.stringify({ Ali: "101", "Ali M": "202", Amin: "303" }) };
+  const request = (recipient: string, token = auth.serviceToken) => new Request("https://finance.test/api/internal/owner-review/test", {
+    method: "POST", headers: { Authorization: "Bearer " + token }, body: JSON.stringify({ recipient })
+  });
+  const original = globalThis.fetch;
+  const deliveries: string[] = [];
+  try {
+    globalThis.fetch = async (input, init) => {
+      const payload = JSON.parse(String(init?.body));
+      if (String(input).startsWith(env.CONVEX_URL)) {
+        assert.equal(payload.path, "ownerReviews:list");
+        return Response.json({ status: "success", value: { rows: [{ id: "abc", current: true, period, revision: 2 }], next: null } });
+      }
+      assert.equal(String(input), "https://api.telegram.org/bottest/sendMessage");
+      assert.match(payload.text, /^\[TEST\]/);
+      assert.match(payload.text, /May 2026 is ready for your sign-off/);
+      assert.match(payload.text, /page=amin-preview&testReview=abc/);
+      deliveries.push(payload.chat_id);
+      return Response.json({ ok: true, result: { chat: { id: Number(payload.chat_id), type: "private" }, message_id: 7 } });
+    };
+    assert.equal((await sendOwnerReviewTest(request("Ali", "wrong"), env)).status, 401);
+    assert.equal((await sendOwnerReviewTest(request("Amin"), env)).status, 400);
+    for (const name of ["Ali", "Ali M"]) {
+      const response = await sendOwnerReviewTest(request(name), env);
+      assert.equal(response.status, 200);
+      assert.equal((await response.json() as { messageId: number }).messageId, 7);
+    }
+    assert.deepEqual(deliveries, ["101", "202"]);
+  } finally { globalThis.fetch = original; }
 });
 
 test("historical sign-off records only the confirmed workbook atomically without owner decisions or email", async () => {
@@ -191,7 +275,8 @@ test("historical sign-off records only the confirmed workbook atomically without
   const id = rows[0].id;
   await assert.rejects(t.mutation(api.ownerReviews.decide, { ...auth, id, owner: "Ben", state: "approved", comment: "" }), /already signed off/);
   assert.equal(await t.mutation(api.ownerReviews.retryEmail, { ...auth, id, owner: "Ben" }), null);
-  assert.equal(await t.mutation(api.ownerReviews.publish, { ...auth, importId: confirmedImport, period: periods[9], actor: "Ali", expectedRevision: 1 }), id);
+  assert.equal(await t.mutation(api.ownerReviews.publish, { ...auth, importId: confirmedImport, period: periods[9], actor: "Ali", expectedRevision: 1, recipients: ["Amin"] }), id);
+  await assert.rejects(t.mutation(api.ownerReviews.invite, { ...auth, id, recipients: ["Ben"] }), /already signed off/);
   assert.equal(await record(), 0);
   assert.deepEqual((await list()).rows, rows);
   assert.deepEqual(await t.run(ctx => ctx.db.system.query("_scheduled_functions").take(1)), []);
@@ -216,4 +301,64 @@ test("owners and the Amin preview receive saved balances only, with debt outside
   assert.equal((await handleOwnerReview(new Request(url + "?preview=Amin"), env, { username: "Other", role: "administrator" })).status, 403);
   assert.equal((await handleOwnerReview(new Request(url, { method: "POST" }), env, { username: "Ben", role: "owner" })).status, 403);
   assert.equal(reads.mock.callCount(), 10);
+});
+
+test("partner statements use each partner’s signed-in identity, including Ishan", async t => {
+  const env = { CONVEX_URL: "https://fixture.convex.cloud", CONVEX_SERVICE_TOKEN: auth.serviceToken };
+  const request = new Request("https://finance.test/api/monthly-review/partner-balances?viewer=finance&owner=Ishan");
+  t.mock.method(ConvexHttpClient.prototype, "query", async (_fn: unknown, args: { viewer: string }) => ({ viewer: args.viewer }));
+  for (const [username, viewer] of [["Amin","Amin"],["Beno","Ben"],["Sani","Sanjin"],["Ishan","Ishan"]]) {
+    assert.deepEqual(await (await handleOwnerReview(request, env, { username, role: "owner" })).json(), { viewer });
+  }
+  assert.equal((await handleOwnerReview(request, env, { username: "Unknown", role:"owner" })).status, 403);
+  assert.deepEqual(await (await handleOwnerReview(request, env, { username: "Ali", role:"finance-operator" })).json(), { viewer: "finance" });
+  const preview = new Request(request.url + "&preview=Amin");
+  assert.deepEqual(await (await handleOwnerReview(preview, env, { username: "Ali", role:"administrator" })).json(), { viewer: "Amin" });
+});
+
+test("Convex scopes payment notes, serializes refreshes and preserves verified balances on failure", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-12-01T12:00Z") });
+  const db = convexTest(schema, { ...modules, "../convex/partnerBalances.ts": () => import("../convex/partnerBalances") });
+  const partners = (["Amin","Sanjin","Ben","Ishan"] as const).map(name => ({
+    name, opening: 100, movement: -10, crypto: 20, owed: 110, salaryRemaining: 0, distributionRemaining: -10,
+    paid: { Salary:10, Expenses:0, Distributions:0 }, payments:[{ id:"1",kind:"Salary" as const,date:"2026-01-12",amount:10,currency:"USD" as const,note:name + " private payment" }]
+  }));
+  const snapshot = { asOf:"2026-11-30",coverage:"2026 Includes October profit and Nov expenses",openingPeriod:"2024-2025",total:440,partners };
+  const query = (viewer: "Amin" | "Ishan" | "finance") => db.query(api.partnerBalances.current, { ...auth, viewer });
+  assert.equal((await query("Amin")).snapshot,null);
+  assert.equal(await db.mutation(internal.partnerBalances.claim,{leaseId:"first"}),true);
+  assert.equal(await db.mutation(internal.partnerBalances.claim,{leaseId:"second"}),false);
+  await db.mutation(internal.partnerBalances.save,{leaseId:"first",snapshot});
+  assert.deepEqual((await query("finance")).snapshot?.partners.map(p => p.name), ["Amin","Sanjin","Ben","Ishan"]);
+  const own = (await query("Amin")).snapshot!;
+  assert.equal(own.total,null);
+  const reviewed = partners.map(p => ({ ...p, revision: 1, review: null }));
+  assert.deepEqual(own.partners,[reviewed[0]]);
+  const ishan = (await query("Ishan")).snapshot!;
+  assert.deepEqual(ishan.partners, [reviewed[3]]);
+  assert.equal(ishan.total, null);
+  assert.doesNotMatch(JSON.stringify(own), /Sanjin|Ishan|Ben/);
+  t.mock.timers.tick(16*60_000);
+  await db.mutation(internal.partnerBalances.claim,{leaseId:"second"});
+  await db.mutation(internal.partnerBalances.failed,{leaseId:"second",retryAt:0});
+  assert.equal((await query("finance")).failed,true);
+  assert.deepEqual((await query("finance")).snapshot, { ...snapshot, partners: reviewed });
+});
+
+test("Distribution opens the monthly review and has no independent approval endpoint", async t => {
+  assert.equal(dashboardPageAllowed("owner", "distribution"), true);
+  const env = { CONVEX_URL: "https://fixture.convex.cloud", CONVEX_SERVICE_TOKEN: auth.serviceToken };
+  const write = t.mock.method(ConvexHttpClient.prototype, "mutation", async () => null);
+  const url = "https://finance.test/api/monthly-review/";
+  const body = { id: "published-review", state: "approved", owner: "Ishan", expectedBalance: { asOf: "2026-11-30", revision: 1 } };
+  const post = (path: string, session: DashboardSession, input: unknown = body) =>
+    handleOwnerReview(new Request(url + path, { method: "POST", body: JSON.stringify(input) }), env, session);
+  for (const username of ["Amin", "Sani", "Beno", "Ishan"]) {
+    assert.equal((await post("sign-balance", { username, role: "owner" })).status, 403);
+  }
+  assert.equal((await post("decision?preview=Amin", { username: "Ali", role: "administrator" })).status, 403);
+  assert.equal((await post("decision", { username: "Amin", role: "owner" }, { ...body, expectedBalance: {} })).status, 400);
+  assert.equal(write.mock.callCount(), 0);
+  assert.equal((await post("decision", { username: "Beno", role: "owner" })).status, 200);
+  assert.deepEqual(write.mock.calls[0].arguments[1], { ...auth, id: body.id, owner: "Ben", state: "approved", comment: "", expectedBalance: body.expectedBalance });
 });

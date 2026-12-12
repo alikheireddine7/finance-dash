@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { ConvexHttpClient } from "convex/browser";
 import { getFunctionName } from "convex/server";
+import { initialTransactionCategories } from "../shared/categories";
 import type { Invoice, Transaction } from "../shared/types";
 import { createAuthSessionToken } from "./auth";
 import worker, {
@@ -104,6 +105,70 @@ test("transaction reviewer sessions expose their role and deny non-review APIs",
 function authenticatedEnv(values: Record<string, unknown>): WorkerEnv {
   return { ...workerTestAuth, ...values } as never;
 }
+
+test("workspace previews use the signed-in administrator's session for target-role reads only", async t => {
+  const origin = "https://finance.thatcanadian.dev";
+  const credential = { salt: "a".repeat(64), hash: "b".repeat(64) };
+  t.mock.method(ConvexHttpClient.prototype, "query", async () => ["saved fixture"]);
+  const env = authenticatedEnv({
+    ASSETS: { fetch: async (request: Request) => new Response(new URL(request.url).pathname) },
+    CONVEX_URL: "https://fixture.convex.cloud", CONVEX_SERVICE_TOKEN: "fixture",
+    TELEGRAM_AUTH_USERS_JSON: JSON.stringify({ Ali: "1", "Ali M": "2", Alaa: "3" }),
+    STATEMENT_PASSWORD_USERS_JSON: JSON.stringify({ "ali m": credential, alaa: credential }),
+    TELEGRAM_TRANSACTION_REVIEWER_USERS_JSON: JSON.stringify({ Meet: "4" }),
+    TELEGRAM_MEDIA_SPEND_USERS_JSON: JSON.stringify({ Hetarth: "5" }),
+    DASHBOARD_FINANCE_OPERATOR_USERS: "Meet", DASHBOARD_MEDIA_SPEND_USERS: "Hetarth"
+  });
+  for (const actor of ["ali", "statement-password:ali m:" + credential.salt]) {
+    const request = async (path: string, method = "GET") => worker.fetch(await authenticatedRequest(origin + path, { method }, actor), env);
+    for (const [slug, username, role, otherApi] of [
+      ["meet", "Meet", "finance-operator", "media-funding"],
+      ["hetarth", "Hetarth", "media-spend-reviewer", "dashboard"]
+    ]) {
+      const page = await request("/preview/" + slug);
+      assert.equal(page.status, 200);
+      assert.equal(await page.text(), "/");
+      assert.equal(page.headers.get("Set-Cookie"), null);
+      assert.match(page.headers.get("Content-Security-Policy") ?? "", new RegExp("/api/preview/" + slug + "/"));
+      const root = "/api/preview/" + slug + "/";
+      const preview = await request(root + "session");
+      assert.deepEqual(await preview.json(), { username, role });
+      assert.equal(preview.headers.get("Set-Cookie"), null);
+      const saved = await request(root + (slug === "meet" ? "manual-bank-transactions?source=trust" : "media-spend/assignments"));
+      assert.equal(saved.status, 200);
+      assert.deepEqual(await saved.json(), ["saved fixture"]);
+      assert.equal((await request(root + otherApi)).status, 403);
+      for (const [method, path] of [["POST", "sync"], ["PATCH", "manual-bank-transactions/1"], ["DELETE", "media-funding/providers/1"], ["PUT", "documents/config"]]) {
+        const response = await request(root + path, method);
+        assert.equal(response.status, 403);
+        assert.match(await response.text(), /read-only/);
+      }
+    }
+    assert.equal((await (await request("/api/session")).json() as { role: string }).role, "administrator");
+  }
+  for (const subject of ["meet", "hetarth", "statement-password:alaa:" + credential.salt]) {
+    for (const path of ["/preview/meet", "/api/preview/hetarth/session"]) {
+      assert.equal((await worker.fetch(await authenticatedRequest(origin + path, {}, subject), env)).status, 403);
+    }
+  }
+  for (const slug of ["meet", "hetarth"]) {
+    const retired = "preview/" + slug;
+    for (const path of ["/api/session", "/api/preview/" + slug + "/session"]) {
+      assert.equal((await worker.fetch(await authenticatedRequest(origin + path, {}, retired), env)).status, 401);
+    }
+    const page = await worker.fetch(await authenticatedRequest(origin + "/preview/" + slug, {}, retired), env);
+    assert.equal(page.status, 303);
+    assert.match(page.headers.get("Location") ?? "", /^\/login\?/);
+  }
+  const previewMeet = await authenticatedRequest(origin + "/api/preview/meet/session", {}, "ali");
+  const reduced = await worker.fetch(previewMeet, { ...env, DASHBOARD_FINANCE_OPERATOR_USERS: "" });
+  assert.deepEqual(await reduced.json(), { username: "Meet", role: "transaction-reviewer" });
+  for (const change of [{ TELEGRAM_TRANSACTION_REVIEWER_USERS_JSON: undefined }, { DASHBOARD_ADMINISTRATOR_USERS: "Meet" }]) {
+    assert.equal((await worker.fetch(previewMeet, { ...env, ...change })).status, 403);
+  }
+  assert.equal((await worker.fetch(new Request(origin + "/api/preview/meet/session"), env)).status, 401);
+  assert.equal((await worker.fetch(await authenticatedRequest(origin + "/api/preview/unknown/session", {}, "ali"), env)).status, 404);
+});
 
 test("expense PDFs stream privately with their original filename after authentication", async t => {
   const document = { id: "receipt-1", storageId: "stored-pdf", fileName: "Supplier reçu.pdf", contentType: "application/pdf" };
@@ -390,6 +455,42 @@ test("historical transaction sync accepts Mercury and requires its configuration
   }), authenticatedEnv({}));
   assert.equal(response.status, 409);
   assert.deepEqual(await response.json(), { message: "mercury is not configured for transaction sync" });
+});
+
+test("bank classification saves plain Flex TikTok purchases and skips failed attempts", async t => {
+  const at = "2026-12-02T12:00:00Z";
+  const purchase: Transaction = {
+    id: "flex-purchase", source: "flex", accountName: "Flex card", date: at.slice(0, 10),
+    counterparty: "TikTok", rawName: "TikTok", description: "TikTok", amount: 5, currency: "USD",
+    direction: "out", status: "posted", category: "Flex",
+    flex: { id: "purchase", type: "card-purchase", status: "settled", occurredAt: at, createdAt: at, modifiedAt: at }
+  };
+  const saved: Transaction[] = [];
+  t.mock.method(ConvexHttpClient.prototype, "query", async (fn: Parameters<typeof getFunctionName>[0]) => {
+    switch (getFunctionName(fn)) {
+      case "banking:getClassificationBacklog": return { hasMore: false, transactions: saved.length ? [] : [
+        purchase, { ...purchase, id: "flex-authorization", status: "pending" },
+        { ...purchase, id: "flex-decline", status: "voided" }
+      ] };
+      case "dashboard:getState": return { transactionCategories: initialTransactionCategories };
+      case "banking:getActivityMetadata": return { accounts: [], syncStates: [], syncHealth: [] };
+      default: assert.fail(`Unexpected query ${getFunctionName(fn)}`);
+    }
+  });
+  t.mock.method(ConvexHttpClient.prototype, "mutation", async (
+    fn: Parameters<typeof getFunctionName>[0], args: { transactions?: Transaction[] }
+  ) => {
+    if (getFunctionName(fn) === "banking:saveTransactionUpdates") saved.push(...args.transactions!);
+    else assert.fail(`Unexpected classification mutation ${getFunctionName(fn)}`);
+    return {};
+  });
+  const response = await worker.fetch(new Request("https://finance.example/api/internal/amex/classify", {
+    method: "POST", headers: { Authorization: "Bearer test-service" }
+  }), authenticatedEnv({ CONVEX_URL: "https://test.convex.cloud", CONVEX_SERVICE_TOKEN: "test-service" }));
+  assert.equal(response.status, 200);
+  assert.deepEqual(saved.map(row => [row.id, row.category, row.categorySource]).sort(), [
+    ["flex-authorization", "Ad spend", "rule"], ["flex-purchase", "Ad spend", "rule"]
+  ]);
 });
 
 test("Amex statement transactions and summaries are readable without live bank API credentials", async (t) => {
@@ -1166,7 +1267,7 @@ test("media spend sync rejects empty and truncated API data before replacing sto
         LEMONMAX_AUTH_TOKEN: "test-auth", LEMONMAX_BEARER_TOKEN: "test-bearer",
         LEMONMAX_SPEND_CURRENCY: "USD", LEMONMAX_SYNC_START_DATE: "2026-08-01" }));
       assert.equal(response.status, 502);
-      assert.deepEqual(mutations, ["mediaSpend:startSync", "mediaSpend:failSync"]);
+      assert.deepEqual(mutations, ["mediaSpend:startSync", "mediaSpend:failSync", "dashboardActivity:record"]);
     }
   } finally { globalThis.fetch = originalFetch; }
 });
@@ -1194,16 +1295,24 @@ test("media spend range reads expose interior missing days even when global cove
 test("Hetarth's Worker session enforces Media Spend access before any financial API call", async () => {
   const env = authenticatedEnv({
     ASSETS: { fetch: async () => new Response("asset") },
+    FLEX_ORGANIZATION_ID: "test-org",
     DASHBOARD_MEDIA_SPEND_USERS: "Hetarth",
     TELEGRAM_MEDIA_SPEND_USERS_JSON: JSON.stringify({ Hetarth: "9090909090" }),
     CONVEX_URL: "https://test.convex.cloud", CONVEX_SERVICE_TOKEN: "test-service"
   });
   const paths: string[] = [];
+  const auditStatuses: number[] = [];
   const assignmentWrites: unknown[] = [];
   const originalFetch = globalThis.fetch;
   globalThis.fetch = async (_input, init) => {
     const body = JSON.parse(String(init?.body));
+    if (body.path === "dashboardActivity:record") {
+      assert.equal(body.args[0].username, "Hetarth");
+      auditStatuses.push(body.args[0].event.status);
+      return Response.json({ status: "success", value: null });
+    }
     paths.push(body.path);
+    if (body.path === "topUps:requestCognitiveTopUp") assert.equal(body.args[0].member, "Hetarth");
     if (body.path === "mediaFunding:assignTargets") {
       assignmentWrites.push(body.args[0]);
       return Response.json({ status: "success", value: { rebuildFrom: "2026-10-18", rebuildTo: "2026-10-18", billingRevisions: [{ providerId: "provider-1", revision: 1 }] } });
@@ -1223,6 +1332,7 @@ test("Hetarth's Worker session enforces Media Spend access before any financial 
       assert.equal(response.status, 403, `${method} ${path}`);
     }
     assert.deepEqual(paths, []);
+    assert.deepEqual(auditStatuses, [403, 403, 403]);
     const assignments = await worker.fetch(await authenticatedRequest("https://finance.example/api/media-spend/assignments", {}, "hetarth"), env);
     assert.equal(assignments.status, 200);
     assert.deepEqual(await assignments.json(), { providers: [{ id: "provider-1", name: "Provider One" }], assignments: [], paymentMethods: [] });
@@ -1241,7 +1351,17 @@ test("Hetarth's Worker session enforces Media Spend access before any financial 
       body: JSON.stringify({ providerId: "provider-1", effectiveFrom: "2026-10-18", targets })
     }, "hetarth"), env);
     assert.equal(saved.status, 200);
+    assert.equal(auditStatuses.at(-1), 200);
     assert.deepEqual(paths.slice(-3), ["mediaFunding:assignTargets", "mediaFunding:rebuildDate", "mediaFunding:completeBillingRebuild"]);
+    const flexUrl = "https://finance.example/api/media-funding/flex-cognitive";
+    assert.equal((await worker.fetch(await authenticatedRequest(flexUrl, {}, "hetarth"), env)).status, 200);
+    assert.equal(paths.at(-1), "topUps:getCognitiveFunds");
+    const payload = JSON.stringify({ amount: 500, submissionId: crypto.randomUUID(), member: "Ali" });
+    assert.equal((await worker.fetch(await authenticatedRequest(flexUrl, { method: "POST", body: payload }, "hetarth"), env)).status, 403);
+    const result = await worker.fetch(await authenticatedRequest(flexUrl, { method: "POST", body: payload, headers: { Origin: "https://finance.example" } }, "hetarth"), env);
+    assert.equal(result.status, 201);
+    assert.equal(paths.at(-1), "topUps:requestCognitiveTopUp");
+    assert.equal((await worker.fetch(await authenticatedRequest(flexUrl, {}, "finance-test"), env)).status, 403);
     assert.equal(assignmentWrites.length, 1);
     assert.deepEqual((assignmentWrites[0] as { targets: unknown }).targets, targets);
   } finally { globalThis.fetch = originalFetch; }
@@ -1262,12 +1382,12 @@ test("manual media sync rejects overlapping imports and oversized ranges before 
   }), env);
   assert.equal(response.status, 409);
   assert.match(await response.text(), /already syncing/);
-  assert.deepEqual(calls, ["mediaSpend:startSync"]);
+  assert.deepEqual(calls, ["mediaSpend:startSync", "dashboardActivity:record"]);
   const tooLarge = await worker.fetch(await authenticatedRequest("https://finance.example/api/media-spend/sync", {
     method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ fromDate: "2026-09-01", toDate: "2026-09-30" })
   }), env);
   assert.equal(tooLarge.status, 400);
-  assert.deepEqual(calls, ["mediaSpend:startSync"]);
+  assert.deepEqual(calls, ["mediaSpend:startSync", "dashboardActivity:record", "dashboardActivity:record"]);
 });
 
 test("signed-out visitors cannot fetch the top-up HTML filename directly", async () => {

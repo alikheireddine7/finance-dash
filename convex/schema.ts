@@ -7,12 +7,14 @@ import {
   transactionTeamAssignment,
   wiseEntity
 } from "./dashboardSchema";
+import { activityTables } from "./dashboardActivitySchema";
 import { flexTables } from "./flexSchema";
 import { receivablesTables } from "./receivablesSchema";
 import { mediaFundingSourceReference } from "./mediaFundingSourceSchema";
 import { intelligenceTables } from "./statementIntelligenceSchema";
 import { topUpFields, topUpRecord } from "./topUpSchema";
 import { replacementFields } from "./meritReplacementSchema";
+import { balancePartner, balanceSnapshot, partnerStatement } from "../shared/partnerBalances";
 import { ownerReviewTables } from "./ownerReviewSchema";
 import { defineSchema, defineTable } from "convex/server";
 import { redtrackRow, redtrackSource } from "./redtrackSchema";
@@ -44,7 +46,18 @@ const profitDistributionPaymentFact = v.object({
 });
 
 export default defineSchema({
+  ...activityTables,
   ...ownerReviewTables,
+  partnerBalanceSnapshots: defineTable({
+    ...balanceSnapshot.fields,
+    revisions: v.optional(v.record(v.string(), v.number()))
+  }).index("by_asOf", ["asOf"]),
+  partnerBalanceSignOffs: defineTable({
+    reviewId: v.optional(v.id("ownerReviews")),
+    partner: balancePartner, asOf: v.string(), revision: v.number(),
+    signedBy: v.string(), signedAt: v.number(), coverage: v.string(), openingPeriod: v.string(), statement: partnerStatement
+  }).index("by_partner_asOf_revision", ["partner", "asOf", "revision"])
+    .index("by_review_partner", ["reviewId", "partner"]),
   ...flexTables,
   ...receivablesTables,
   statementCaptureDevices: defineTable({ actor: v.string(), tokenHash: v.string(), active: v.boolean(), createdAt: v.number(), minuteStart: v.number(), minuteCount: v.number(), dayStart: v.number(), dayCount: v.number() }).index("by_actor", ["actor"]).index("by_tokenHash", ["tokenHash"]),
@@ -52,7 +65,7 @@ export default defineSchema({
   ...statementMailboxTables,
   ...exactTables,
   ...invoiceTables,
-  topUpRequests: defineTable(topUpFields).index("by_submission", ["submissionId"]).index("by_document", ["documentId"]).index("by_status", ["status"]).index("by_deleted", ["deletedAt"]).index("by_deleted_status", ["deletedAt", "status"]).index("by_adjust_prompt", ["adjustPromptId"]).index("by_team", ["team"]),
+  topUpRequests: defineTable(topUpFields).index("by_kind_member_deleted", ["kind", "member", "deletedAt"]).index("by_submission", ["submissionId"]).index("by_document", ["documentId"]).index("by_status", ["status"]).index("by_deleted", ["deletedAt"]).index("by_deleted_status", ["deletedAt", "status"]).index("by_adjust_prompt", ["adjustPromptId"]).index("by_team", ["team"]),
   topUpSettings: defineTable({ key: v.string(), sequence: v.number() }).index("by_key", ["key"]),
   topUpRateLimits: defineTable({ key: v.string(), count: v.number(), expiresAt: v.number() }).index("by_key", ["key"]).index("by_expiry", ["expiresAt"]),
   topUpDeliveries: defineTable({ requestId: v.id("topUpRequests"), version: v.number(), state: v.string(), attempts: v.number(), token: v.optional(v.string()), error: v.optional(v.string()), messageId: v.optional(v.number()), deletedSnapshot: v.optional(topUpRecord) }).index("by_request_version", ["requestId", "version"]),
@@ -90,7 +103,9 @@ export default defineSchema({
   redtrackSyncState: defineTable({ key: v.string(), attemptId: v.optional(v.string()), leaseUntil: v.optional(v.number()),
     nextRequestAt: v.optional(v.number()), retryAt: v.optional(v.number()), lastError: v.optional(v.string()),
     sources: v.optional(v.array(redtrackSource)), sourcesSavedAt: v.optional(v.number()) }).index("by_key", ["key"]),
-  amexStatementImports: defineTable(amexStatementFields).index("by_content_hash", ["contentHash"]),
+  amexStatementImports: defineTable(amexStatementFields)
+    .index("by_content_hash", ["contentHash"])
+    .index("by_status", ["status"]),
   amexStatementAccounts: defineTable({ id: v.string(), name: v.string(), source: v.literal("amex"), currency: v.string() }).index("by_account_id", ["id"]),
   financialDocuments: defineTable(financialDocumentFields)
     .index("by_kind", ["kind"])

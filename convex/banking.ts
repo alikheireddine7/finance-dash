@@ -24,7 +24,7 @@ import {
 } from "../shared/distribution";
 import { assertBankActivityBatchBudget } from "../shared/bankRecordValidation";
 import { aggregateAnalyticsCategoryCompanies } from "../shared/categoryCompanies";
-import { transactionBusinessCategory } from "../shared/categories";
+import { transactionBusinessCategory, transactionClassificationBasis } from "../shared/categories";
 import { isSlashDailyCardPayment } from "../shared/transactionPresentation";
 import { wiseMovementClassification } from "../shared/wiseCategorization";
 import {
@@ -78,6 +78,7 @@ const ingestTransaction = v.object({
 });
 const transactionEnrichmentUpdate = v.object({
   id: v.string(),
+  expectedClassification: v.optional(v.string()),
   category: v.string(),
   merchantName: v.optional(v.string()),
   merchantKey: v.optional(v.string()),
@@ -741,6 +742,7 @@ export const getProfitFactsPage = query({
 export const getRevolutActivityDirectory = query({
   args: { serviceToken: v.string() },
   returns: v.object({
+    dnAccountIds: v.array(v.string()),
     lmdAccounts: v.array(v.object({ id: v.string(), name: v.string() })),
     coverageFrom: v.optional(v.string()),
     coverageThrough: v.optional(v.string())
@@ -760,6 +762,7 @@ export const getRevolutActivityDirectory = query({
       if (owner.companyId === "digital-nudge" && lmd.has(owner.accountId)) throw new ConvexError("Conflicting Revolut wallet owners");
     }
     return {
+      dnAccountIds: owners.filter(owner => owner.companyId === "digital-nudge").map(owner => owner.accountId),
       lmdAccounts: Array.from(lmd, ([id, name]) => ({ id, name })),
       coverageFrom: feed?.coverageFrom, coverageThrough: feed?.coverageThrough
     };
@@ -797,6 +800,7 @@ export const getRevolutLmdActivityPage = query({
 export const getActivityPage = query({
   args: {
     serviceToken: v.string(),
+    expectedConnectionKey: v.optional(v.string()),
     source: v.optional(bankSource),
     direction: v.optional(v.union(v.literal("in"), v.literal("out"))),
     fromDate: v.string(),
@@ -835,6 +839,9 @@ export const getActivityPage = query({
       ? undefined
       : bindings.find((binding) => binding.source === source)?.connectionKey
         ?? "__no_active_bank_connection__";
+    if (args.expectedConnectionKey !== undefined && args.expectedConnectionKey !== sourceConnectionKey) {
+      throw new ConvexError({ code: "BANK_CONNECTION_MISMATCH" });
+    }
     const activityQuery = source === undefined && direction === undefined
       ? ctx.db
         .query("bankTransactions")
@@ -1660,21 +1667,22 @@ export async function applyActivityBatch(
           field: "matchedInvoiceId"
         });
       }
-      const categoryOwner = coalescedLegacy?.categorySource === "manual"
+      const savedCategoryOwner = coalescedLegacy?.categorySource === "manual"
         ? coalescedLegacy
         : existing.categorySource === "manual"
           ? existing
           : coalescedLegacy ?? existing;
+      const reclassifyFlex = fresh.source === "flex" && savedCategoryOwner.categorySource !== "manual"
+        && (existing.direction !== fresh.direction || (existing.status === "voided" && fresh.status !== "voided"));
+      const categoryOwner = reclassifyFlex ? fresh : savedCategoryOwner;
+      const classificationComplete = reclassifyFlex ? fresh.classificationComplete
+        : coalescedLegacy?.classificationComplete ?? existing.classificationComplete ?? fresh.classificationComplete;
       const update = {
         ...fresh,
         category: categoryOwner.category,
         merchantName: coalescedLegacy?.merchantName ?? existing.merchantName ?? fresh.merchantName,
         merchantKey: coalescedLegacy?.merchantKey ?? existing.merchantKey ?? fresh.merchantKey,
-        classificationComplete: fresh.status === "voided"
-          ? true
-          : coalescedLegacy?.classificationComplete
-            ?? existing.classificationComplete
-            ?? fresh.classificationComplete,
+        classificationComplete: fresh.status === "voided" ? true : classificationComplete,
         categorySource: categoryOwner.categorySource ?? fresh.categorySource,
         categoryConfidence: categoryOwner.categoryConfidence ?? fresh.categoryConfidence,
         categoryReason: categoryOwner.categoryReason ?? fresh.categoryReason,
@@ -1878,6 +1886,7 @@ export const saveTransactionUpdates = mutation({
         .withIndex("by_transaction_id", (q) => q.eq("id", item.id))
         .unique();
       if (!existing) continue;
+      if (item.expectedClassification !== undefined && item.expectedClassification !== transactionClassificationBasis(existing)) continue;
       const update = {
         category: item.category,
         merchantName: item.merchantName,
@@ -1890,9 +1899,11 @@ export const saveTransactionUpdates = mutation({
         companyMatchSource: item.companyMatchSource,
         companyConfidence: item.companyConfidence,
         companyMatchReason: item.companyMatchReason,
-        invoiceMatchSource: item.invoiceMatchSource,
-        invoiceMatchConfidence: item.invoiceMatchConfidence,
-        invoiceMatchReason: item.invoiceMatchReason,
+        ...(item.expectedClassification === undefined ? {
+          invoiceMatchSource: item.invoiceMatchSource,
+          invoiceMatchConfidence: item.invoiceMatchConfidence,
+          invoiceMatchReason: item.invoiceMatchReason
+        } : {}),
         confidence: item.confidence,
         matchReason: item.matchReason,
         ...wiseMovementClassification(existing)

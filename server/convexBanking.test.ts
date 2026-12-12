@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { transactionClassificationBasis } from "../shared/categories";
+import type { Transaction } from "../shared/types";
+import { bankProviderTransactionId } from "../shared/providerIdentity";
 import { ConvexError } from "convex/values";
 import {
   canonicalWiseCsvTransactionId,
@@ -150,6 +153,7 @@ test("classification backlog fairly interleaves bank sources", async () => {
 
 type ActivityPageArgs = {
   serviceToken: string;
+  expectedConnectionKey?: string;
   source?: "wise" | "revolut" | "slash" | "amex";
   direction?: "in" | "out";
   fromDate: string;
@@ -319,6 +323,17 @@ test("bank activity pages use a stable indexed contract for every filter combina
       assert.equal(result.page[0].profitContributionVersion, undefined);
       assert.equal(result.page[0].id, "transaction-1");
     }
+  });
+});
+
+test("a report scoped to a replaced bank connection cannot read the new connection's rows", async () => {
+  await withServiceToken(async () => {
+    const trace: QueryTrace = { constraints: [] };
+    await assert.rejects(getActivityPageHandler(activityQueryContext(trace), {
+      serviceToken: "expected-token", source: "wise", expectedConnectionKey: "b".repeat(64),
+      fromDate: "2026-06-01", toDate: "2026-06-02", order: "asc", paginationOpts: { cursor: null, numItems: 200 }
+    }), /BANK_CONNECTION_MISMATCH/);
+    assert.equal(trace.table, undefined);
   });
 });
 
@@ -1280,6 +1295,41 @@ test("Wise CSV identity repair merges timezone variants and preserves reviewed d
     assert.equal(ctx.tables.bankTransactions[0].id, canonicalId);
     assert.equal(ctx.tables.bankTransactions[0].category, "Revenue");
     assert.equal(ctx.tables.bankTransactions[0].categorySource, "manual");
+  });
+});
+
+test("Flex reopens a failed purchase for classification and applies a subsequent refund", async () => {
+  await withServiceToken(async () => {
+    const connectionKey = "a".repeat(64);
+    const ctx = memoryBankingContext({
+      bankLedgerCutover: [{ _id: "ready", _creationTime: 1, key: "default", status: "ready" }],
+      bankConnectionBindings: [{ _id: "binding", _creationTime: 1, source: "flex", connectionKey }]
+    });
+    const upsert = handlerOf<Record<string, unknown>, unknown>(upsertActivityBatch);
+    const purchase = bankTransactionValue("purchase", 5, "USD", "out", "Flex", {
+      source: "flex", id: bankProviderTransactionId("flex", ["account", "purchase"]), accountId: "flex-account"
+    });
+    const sync = (fields: Record<string, unknown>) => upsert(ctx, {
+      source: "flex", connectionKey, serviceToken: "expected-token", syncedAt: "2026-12-02T12:00:00Z",
+      accounts: [], replaceAccounts: false, transactions: [{ ...purchase, ...fields }]
+    });
+    await sync({ status: "voided" });
+    await sync({ status: "posted" });
+    assert.equal(ctx.tables.bankTransactions[0].classificationComplete, undefined);
+    const save = handlerOf<Record<string, unknown>, unknown>(saveTransactionUpdates);
+    await save(ctx, { serviceToken: "expected-token", transactions: [{
+      id: purchase.id, category: "Ad spend", categorySource: "rule", classificationComplete: true
+    }] });
+    await sync({ status: "posted" });
+    assert.equal(ctx.tables.bankTransactions[0].category, "Ad spend");
+    const previousBasis = transactionClassificationBasis(ctx.tables.bankTransactions[0] as unknown as Transaction);
+    await sync({ direction: "in", category: "Refunds and chargebacks", categorySource: "rule", classificationComplete: true });
+    const staleResult = await save(ctx, { serviceToken: "expected-token", transactions: [{
+      id: purchase.id, expectedClassification: previousBasis, category: "Ad spend", classificationComplete: true
+    }] });
+    assert.deepEqual(staleResult, { updated: 0 });
+    assert.equal(ctx.tables.bankTransactions[0].category, "Refunds and chargebacks");
+    assert.equal(ctx.tables.bankTransactions[0].classificationComplete, true);
   });
 });
 

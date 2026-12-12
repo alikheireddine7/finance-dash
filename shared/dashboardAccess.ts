@@ -2,14 +2,26 @@ import type { DashboardAccessRole } from "./types";
 
 export const financeOperatorPages = ["banks", "documents", "analytics", "management"] as const;
 
-export function canPreviewAmin(role: DashboardAccessRole, username: string | undefined): boolean {
+export function isAliAdministratorName(username: string | undefined): boolean {
   const name = username?.trim().toLowerCase().replace(/\s+/g, " ");
-  return role === "administrator" && (name === "ali" || name === "ali m");
+  return name === "ali" || name === "ali m";
+}
+
+export const previewTargets = ["Meet", "Hetarth"] as const;
+
+export type PreviewTarget = typeof previewTargets[number];
+export function previewTarget(slug: string): PreviewTarget | undefined {
+  return previewTargets.find(name => name.toLowerCase() === slug);
+}
+
+export function canAccessPreviews(role: DashboardAccessRole, username: string | undefined): boolean {
+  return role === "administrator" && isAliAdministratorName(username);
 }
 
 export function dashboardPageAllowed(role: DashboardAccessRole, page: string, username?: string): boolean {
-  if (page === "amin-preview") return canPreviewAmin(role, username);
-  if (page === "owner" || role === "owner") return role === "owner" && page === "owner";
+  if (page === "cash-flow-received" || page === "activity-log") return role === "administrator" && isAliAdministratorName(username);
+  if (page === "preview" || page === "amin-preview") return canAccessPreviews(role, username);
+  if (page === "owner" || role === "owner") return role === "owner" && (page === "owner" || page === "distribution");
   if (role === "top-up-reviewer") return page === "top-ups" || page === "documents";
   if (role === "administrator") return true;
   if (role === "transaction-reviewer") return page === "banks";
@@ -24,14 +36,18 @@ export function dashboardHomePage(role: DashboardAccessRole): "owner" | "overvie
   return role === "media-spend-reviewer" ? "media-spend" : "banks";
 }
 
+export function canRequestCognitiveFunds(role: DashboardAccessRole, username: string): boolean {
+  return role === "media-spend-reviewer" && username.trim().toLowerCase() === "hetarth";
+}
+
 export function mediaSpendReviewerCanAccess(request: Request): boolean {
   const path = new URL(request.url).pathname;
   if (request.method === "GET") {
     return ["/api/session", "/api/media-spend", "/api/media-spend/assignments",
-      "/api/media-spend/wagner", "/api/media-spend/wagner/dimensions", "/api/media-funding", "/api/media-funding/companies"].includes(path);
+      "/api/media-spend/wagner", "/api/media-spend/wagner/dimensions", "/api/media-funding", "/api/media-funding/companies", "/api/media-funding/flex-cognitive"].includes(path);
   }
   if (request.method === "POST") {
-    return ["/api/media-spend/sync", "/api/media-funding/assignments", "/api/media-funding/payment-methods", "/api/media-funding/providers"].includes(path);
+    return ["/api/media-funding/flex-cognitive", "/api/media-spend/sync", "/api/media-funding/assignments", "/api/media-funding/payment-methods", "/api/media-funding/providers"].includes(path);
   }
   if (request.method === "PATCH") return /^\/api\/media-funding\/providers\/[^/]+$/u.test(path);
   if (request.method === "DELETE") return /^\/api\/media-funding\/(?:providers|assignments)\/[^/]+$/u.test(path);
@@ -87,12 +103,12 @@ export function topUpReviewerCanAccess(request: Request): boolean {
 
 export function financeReviewAccess(request: Request): boolean {
   const path = new URL(request.url).pathname;
-  if (request.method === "GET") return ["/api/monthly-review/list", "/api/monthly-review/contacts"].includes(path);
-  return request.method === "POST" && ["publish", "contacts", "retry-email"].some(action => path === "/api/monthly-review/" + action);
+  if (request.method === "GET") return ["/api/monthly-review/list", "/api/monthly-review/contacts", "/api/monthly-review/partner-balances"].includes(path);
+  return request.method === "POST" && ["publish", "invite", "contacts", "retry-email"].some(action => path === "/api/monthly-review/" + action);
 }
 
 export function ownerReviewAccess(request: Request): boolean {
   const path = new URL(request.url).pathname;
-  if (request.method === "GET") return ["/api/session", "/api/monthly-review/bank-balances", "/api/monthly-review/imported", "/api/monthly-review/list", "/api/monthly-review/report", "/api/monthly-review/transactions"].includes(path);
+  if (request.method === "GET") return ["/api/session", "/api/monthly-review/cash-flow", "/api/monthly-review/partner-balances", "/api/monthly-review/bank-balances", "/api/monthly-review/imported", "/api/monthly-review/list", "/api/monthly-review/report", "/api/monthly-review/transactions"].includes(path);
   return request.method === "POST" && path === "/api/monthly-review/decision";
 }

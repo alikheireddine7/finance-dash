@@ -179,6 +179,61 @@ test("Meet's existing authenticated login gains finance operator access without 
   }), { ...env as object, DASHBOARD_FINANCE_OPERATOR_USERS: "Unknown" } as never), null);
 });
 
+for (const [target, role, personalChat] of [
+  ["Meet", "finance-operator", "7070707070"],
+  ["Hetarth", "media-spend-reviewer", "8181818181"]
+]) {
+  test(`retired Preview/${target} cannot sign in and ${target} keeps personal access`, async () => {
+    const state = new FakeTelegramOtpState();
+    const env = {
+      ...telegramEnv(state) as object,
+      TELEGRAM_TRANSACTION_REVIEWER_USERS_JSON: JSON.stringify({ Meet: "7070707070" }),
+      DASHBOARD_FINANCE_OPERATOR_USERS: "Meet",
+      TELEGRAM_MEDIA_SPEND_USERS_JSON: JSON.stringify({ Hetarth: "8181818181" }),
+      DASHBOARD_MEDIA_SPEND_USERS: "Hetarth"
+    } as never;
+    const hostname = "finance.thatcanadian.dev";
+    const login = `https://${hostname}/login`;
+    const alias = "Preview/" + target;
+    const link = login + "?preview=" + target.toLowerCase();
+    const deliveries: string[] = [];
+    const activity: string[] = [];
+    const dependencies = {
+      generateOtp: () => "654321",
+      async sendTelegramOtp(_env: unknown, chatId: string) { deliveries.push(chatId); },
+      async onSessionActivity(username: string) { activity.push(username); }
+    };
+    const page = await enforceSiteAuthentication(new Request(link), env);
+    assert.equal(page?.status, 200);
+    assert.doesNotMatch(await page!.text(), /Preview\/(Meet|Hetarth)/i);
+    const adminToken = await createAuthSessionToken(testSessionSecret, hostname, "ali");
+    const signedIn = await enforceSiteAuthentication(new Request(link, {
+      headers: { Cookie: "__Host-finance_session=" + adminToken }
+    }), env);
+    assert.equal(signedIn?.status, 303);
+    const requestCode = (username: string) => enforceSiteAuthentication(formRequest(login, { step: "request", username }), env, dependencies);
+    const verify = (challenge: Response) => enforceSiteAuthentication(
+      formRequest(login, { step: "verify", code: "654321" }, cookieFrom(challenge, "__Host-finance_login")), env, dependencies
+    );
+    const retired = await requestCode(alias);
+    assert.equal(retired?.status, 200); // Unknown usernames receive the generic challenge screen.
+    assert.deepEqual(deliveries, []);
+    assert.equal(state.state, undefined);
+    const denied = await verify(retired!);
+    assert.equal(denied?.status, 401);
+    assert.doesNotMatch(denied!.headers.get("Set-Cookie") ?? "", /__Host-finance_session=/);
+    const personal = await requestCode(target);
+    assert.deepEqual(deliveries, [personalChat]);
+    const signed = await verify(personal!);
+    assert.equal(signed?.status, 303);
+    assert.deepEqual(activity, [target]);
+    const request = new Request(`https://${hostname}/api/session`, {
+      headers: { Cookie: cookieFrom(signed!, "__Host-finance_session") }
+    });
+    assert.deepEqual(await getDashboardSession(request, env), { username: target, role });
+  });
+}
+
 test("authentication fails closed when Telegram secrets are missing or malformed", async () => {
   const pageResponse = await enforceSiteAuthentication(new Request("https://finance.example/"), {} as never);
   assert.equal(pageResponse?.status, 503);
@@ -281,7 +336,9 @@ test("Telegram OTP creates a secure session that authenticates the next request"
   const now = Date.now();
   const env = telegramEnv();
   const delivered: Array<{ chatId: string; code: string }> = [];
+  const activity: string[] = [];
   const dependencies = {
+    async onSessionActivity(username: string, kind: string) { activity.push(username + " " + kind); },
     now: () => now,
     generateOtp: () => "123456",
     async sendTelegramOtp(_env: unknown, chatId: string, code: string) {
@@ -306,6 +363,7 @@ test("Telegram OTP creates a secure session that authenticates the next request"
   assert.match(await requestResponse?.text() ?? "", /Enter the 6-digit code sent to Ali M on Telegram/);
   const loginCookie = cookieFrom(requestResponse as Response, "__Host-finance_login");
 
+  assert.deepEqual(activity, []);
   const verifyResponse = await enforceSiteAuthentication(
     formRequest("https://finance.example/login", {
       step: "verify",
@@ -327,6 +385,7 @@ test("Telegram OTP creates a secure session that authenticates the next request"
     dependencies as never
   );
   assert.equal(authenticatedResponse, null);
+  assert.deepEqual(activity, ["Ali M login"]);
 });
 
 test("configured passwordless user signs in immediately after the mandatory Telegram alert", async () => {
@@ -577,7 +636,7 @@ test("the configured administrator grant promotes only a registered Alaa identit
 });
 
 test("owner roles follow the authenticated account and finance sign-off requires a verified login", async () => {
-  for (const name of ["Amin", "Sanjin", "Sani", "Ben", "Beno"]) {
+  for (const name of ["Amin", "Sanjin", "Sani", "Ben", "Beno", "Ishan"]) {
     const env = { ...(telegramEnv() as WorkerEnv), TELEGRAM_AUTH_USERS_JSON: JSON.stringify({ [name]: "70707070" }),
       TELEGRAM_PASSWORDLESS_USERS_JSON: JSON.stringify([name]), DASHBOARD_ADMINISTRATOR_USERS: name };
     const host = "finance.thatcanadian.dev";

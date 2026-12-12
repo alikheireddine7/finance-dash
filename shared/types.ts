@@ -581,7 +581,8 @@ export interface Transaction {
   cardLastFour?: string;
   /** Provider-specific enrichment version proving card metadata was checked, even for non-card activity. */
   cardMetadataVersion?: number;
-  flex?: { id: string; type: string; status: string; occurredAt: string; createdAt: string; modifiedAt: string; declineReason?: string };
+  flex?: { id: string; type: string; status: string; occurredAt: string; createdAt: string; modifiedAt: string; declineReason?: string;
+    adjustment?: { origin: string; amount: number; currency: string } };
   amount: number;
   currency: string;
   cashback?: {
@@ -788,6 +789,7 @@ export interface TransactionPage {
   continueCursor: string | null;
   isDone: boolean;
   totalCount?: number;
+  sourcePeriod?: Pick<BankPeriodSourceMetrics, "moneyIn" | "moneyOut">;
   revolutPeriod?: Pick<BankPeriodSourceMetrics, "moneyIn" | "moneyOut">;
   coverage?: Array<{
     source: BankTransactionSource;

@@ -1,3 +1,4 @@
+import { dashboardApiBase as apiBase } from "@/lib/dashboard-preview";
 import { useEffect, useRef, useState } from "react";
 import { CheckCircle2, CircleAlert, Download, Loader2, Upload } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -9,7 +10,7 @@ import { SortableTableHead, compareTableValues, type TableSortDirection } from "
 import { useUrlState } from "@/lib/url-state";
 import { amexStatementMaximumBytes, type AmexStatementDetail, type AmexStatementRecord, type AmexStatementRow } from "../../../shared/amexStatements";
 
-const apiBase = import.meta.env.VITE_API_BASE || "/api";
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const response = await fetch(`${apiBase}/amex/statements${path}`, init);
   const body = await response.json();
@@ -17,11 +18,51 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   return body as T;
 }
 const amount = (value: number, currency: string) => new Intl.NumberFormat("en-GB", { style: "currency", currency }).format(value);
-const historyColumns = ["createdAt", "fileName", "cardLastFour", "status", "transactionCount", "inserted", "duplicates"] as const;
+const historyColumns = ["createdAt", "periodStart", "fileName", "cardLastFour", "status", "transactionCount", "inserted", "duplicates"] as const;
 const rowColumns = ["date", "description", "cardLastFour", "cardHolderName", "amount"] as const;
 type HistorySort = typeof historyColumns[number];
 type RowSort = typeof rowColumns[number];
 type Operation = "preview" | "import" | "discard";
+
+type StatementDates = Pick<AmexStatementRecord, "createdAt" | "periodStart" | "periodEnd">;
+const transactionDate = new Intl.DateTimeFormat("en-GB", { day: "numeric", month: "short", year: "numeric", timeZone: "UTC" });
+const uploadDate = new Intl.DateTimeFormat("en-GB", { day: "numeric", month: "short", year: "numeric" });
+function transactionDateRange({ periodStart, periodEnd }: StatementDates) {
+  return transactionDate.formatRange(new Date(periodStart), new Date(periodEnd));
+}
+
+export function LatestAmexStatement() {
+  const [latest, setLatest] = useState<StatementDates | null>();
+  const [failed, setFailed] = useState(false);
+  useEffect(() => {
+    let controller: AbortController;
+    async function load() {
+      controller?.abort();
+      controller = new AbortController();
+      const { signal } = controller;
+      try {
+        const statement = await request<StatementDates | null>("/latest", { signal });
+        if (!signal.aborted) { setLatest(statement); setFailed(false); }
+      } catch {
+        if (!signal.aborted) setFailed(true);
+      }
+    }
+    void load();
+    window.addEventListener("amex-statements-imported", load);
+    window.addEventListener("focus", load);
+    return () => {
+      controller.abort();
+      window.removeEventListener("amex-statements-imported", load);
+      window.removeEventListener("focus", load);
+    };
+  }, []);
+  return <div className="amex-latest-statement">
+    <strong>Latest imported statement</strong>
+    {latest ? <><span>{transactionDateRange(latest)}</span><span>Uploaded {uploadDate.format(new Date(latest.createdAt))}</span></>
+      : !failed && <span>{latest === null ? "No statements imported" : "Loading…"}</span>}
+    {failed && <span role="status">Couldn’t refresh latest statement</span>}
+  </div>;
+}
 
 export function AmexStatementImport({ onImported }: { onImported: () => Promise<void> }) {
   const [openState, setOpenState] = useUrlState("amexImport", "");
@@ -117,13 +158,16 @@ export function AmexStatementImport({ onImported }: { onImported: () => Promise<
   function sortHistory(column: HistorySort) { if (column === historySort) setHistoryDirection(d => d === "asc" ? "desc" : "asc"); else { setHistorySort(column); setHistoryDirection("asc"); } }
   function sortRows(column: RowSort) { if (column === rowSort) setRowDirection(d => d === "asc" ? "desc" : "asc"); else { setRowSort(column); setRowDirection("asc"); } }
   const rows = [...(detail?.rows ?? [])].sort((a, b) => compareTableValues(a[rowSort], b[rowSort], rowDirection));
-  const records = [...history].sort((a, b) => compareTableValues(a[historySort], b[historySort], historyDirection));
+  const records = [...history].sort((a, b) => {
+    const order = compareTableValues(a[historySort], b[historySort], historyDirection);
+    return historySort === "periodStart" && order === 0 ? compareTableValues(a.periodEnd, b.periodEnd, historyDirection) : order;
+  });
   const record = detail?.record;
   function close() { setId(""); setOpenState(""); setFile(null); setDuplicateUploadId(""); }
   const importing = record?.status === "importing" || operation === "import";
   const importAllowed = record && ["ready", "failed"].includes(record.status);
   return <>
-    <Button className="secondary-button" onClick={() => setOpenState("open")}>{activeImport ? <Loader2 size={15} className="spin" /> : <Upload size={15} />}{activeImport ? `Importing ${activeImport.processed} / ${activeImport.transactionCount}` : "Statements"}</Button>
+    <Button className="secondary-button amex-statements-button" onClick={() => setOpenState("open")} title="Amex statements">{activeImport ? <Loader2 size={15} className="spin" /> : <Upload size={15} />}<span>{activeImport ? `Importing ${activeImport.processed} / ${activeImport.transactionCount}` : "Statements"}</span></Button>
     <Dialog open={open} onOpenChange={value => { if (!value && !busy) close(); }}>
       <DialogContent className="amex-import-dialog" aria-describedby={undefined}>
         <div className="amex-import-heading"><DialogTitle>Amex statements</DialogTitle><InfoPopover label="Amex statement import help">Choosing a file prepares a preview. Review the rows, then click Import transactions. Upload PDFs or CSVs up to 10 MB and 1,000 transactions. Currency defaults to EUR. CSV dates are detected automatically, including month/day/year in Dutch Account Activity exports. Choose a date format if an export is ambiguous. Use the same primary card’s last four digits on every upload; a single saved account is filled in for you. Purchases and fees are charges; refunds and repayments are credits. No live balance is inferred from statements. In Telegram, send the file with a caption such as /amex EUR 1234. Duplicate matching uses the card, date, amount, description and repeated-row count; export complete days with consistent descriptions. Classification runs automatically after import.</InfoPopover></div>
@@ -143,10 +187,12 @@ export function AmexStatementImport({ onImported }: { onImported: () => Promise<
           </form>
           <h3>Recent statements</h3>
           <div className="table-wrap amex-statement-table"><table><thead><tr>
-            {historyColumns.map((column, index) => <SortableTableHead key={column} sortKey={column} activeSortKey={historySort} direction={historyDirection} onSort={sortHistory}>{["Uploaded", "File", "Card", "Status", "Rows", "New", "Duplicates"][index]}</SortableTableHead>)}<th scope="col"><span className="sr-only">Actions</span></th>
+            {historyColumns.map((column, index) => <SortableTableHead key={column} sortKey={column} activeSortKey={historySort} direction={historyDirection} onSort={sortHistory}>{["Uploaded", "Transaction date range", "File", "Card", "Status", "Rows", "New", "Duplicates"][index]}</SortableTableHead>)}<th scope="col"><span className="sr-only">Actions</span></th>
           </tr></thead><tbody>{records.map(item => <tr key={item._id}>
-            <td>{new Date(item.createdAt).toLocaleDateString("en-GB")}</td><td>{item.fileName}</td><td>•{item.cardLastFour}</td><td><span className="amex-history-status" data-status={item.status}>{item.status === "imported" ? <CheckCircle2 size={14} /> : item.status === "importing" ? <Loader2 size={14} className="spin" /> : null}{item.status === "ready" ? "Not imported" : item.status === "importing" ? `Importing ${item.processed} / ${item.transactionCount}` : item.status === "failed" ? "Import stopped" : "Imported"}</span></td><td>{item.transactionCount}</td><td>{item.status === "ready" ? "—" : item.inserted}</td><td>{item.status === "ready" ? "—" : item.duplicates}</td><td><Button variant="ghost" onClick={() => setId(item._id)}>{item.status === "ready" ? "Review & import" : item.status === "failed" ? "Resume" : "View"}</Button></td>
-          </tr>)}{!records.length && <tr><td colSpan={8}>{loading ? "Loading…" : "No statements uploaded"}</td></tr>}</tbody></table></div>
+            <td>{uploadDate.format(new Date(item.createdAt))}</td>
+            <td className="whitespace-nowrap">{transactionDateRange(item)}</td>
+            <td>{item.fileName}</td><td>•{item.cardLastFour}</td><td><span className="amex-history-status" data-status={item.status}>{item.status === "imported" ? <CheckCircle2 size={14} /> : item.status === "importing" ? <Loader2 size={14} className="spin" /> : null}{item.status === "ready" ? "Not imported" : item.status === "importing" ? `Importing ${item.processed} / ${item.transactionCount}` : item.status === "failed" ? "Import stopped" : "Imported"}</span></td><td>{item.transactionCount}</td><td>{item.status === "ready" ? "—" : item.inserted}</td><td>{item.status === "ready" ? "—" : item.duplicates}</td><td><Button variant="ghost" onClick={() => setId(item._id)}>{item.status === "ready" ? "Review & import" : item.status === "failed" ? "Resume" : "View"}</Button></td>
+          </tr>)}{!records.length && <tr><td colSpan={historyColumns.length + 1}>{loading ? "Loading…" : "No statements uploaded"}</td></tr>}</tbody></table></div>
         </> : record && <>
           <div className="amex-statement-title"><Button variant="ghost" disabled={busy} onClick={() => { setOpenState("open"); setId(""); }}>← All statements</Button><strong>{record.fileName}</strong><a href={`${apiBase}/amex/statements/${id}/file`} aria-label="Download original statement"><Download size={17} /></a></div>
           <div className="amex-statement-summary"><span>Amex •{record.cardLastFour} · {record.currency}</span><span>{record.periodStart} – {record.periodEnd}</span><span>{record.transactionCount} transactions</span><span>Charges {amount(record.chargesTotal, record.currency)}</span><span>Credits {amount(record.creditsTotal, record.currency)}</span></div>

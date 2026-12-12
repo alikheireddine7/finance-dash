@@ -1,7 +1,8 @@
+import { dashboardActionLabel, handleDashboardActivity, recordServerActivity } from "./dashboardActivity";
 import { fetchFlexActivityBatch, flexRefreshMs, FlexRateLimitError } from "../shared/flexApi";
 import { flexCardObservations, flexBalanceObservations } from "../shared/flexAlerts";
 import { handleTrackerApi, runTrackerMaintenance, deliverTrackerNotifications, trackerTelegramCommand } from "./receivablesTracker";
-import { isActiveBalanceSource, isBankSourceFilter, selectedBankSources } from "../shared/banks";
+import { isActiveBalanceSource, isBankSource, isBankSourceFilter, matchesBankChoices, selectedBankChoices, selectedBankSources, transactionSourceLabel } from "../shared/banks";
 import { meritHistoryKey, validateMeritHistory } from "../shared/meritHistory";
 import { assertSavedMercuryBalances, mercuryConnections, mercuryEntities, mercuryTokenNames } from "../shared/mercuryEntities";
 import { syncStatementRevolutLmd } from "./statementRevolutLmd";
@@ -15,9 +16,10 @@ import { handleRevolutAuthorization } from "./revolutAuthorization";
 import { routeStatementSurface, statementsInbox } from "./statementRouting";
 import { fetchAppShell, isPublicTopUpPath } from "./appShell";
 import { receiveStatementEmail } from "./statements";
-import { handlePublicTopUps, handleTopUpApi, handleTopUpTelegram, refreshTopUpButtons, sendTopUpNotification, testWagnerNotice, topUpSetup, WagnerNoticeError } from "./topUps";
+import { handleCognitiveFunds, handlePublicTopUps, handleTopUpApi, handleTopUpTelegram, refreshTopUpButtons, sendTopUpNotification, testWagnerNotice, topUpSetup, WagnerNoticeError } from "./topUps";
 import { prepareTopUpDraft } from "./topUpDrafts";
-import { handleOwnerReview, sendOwnerReviewEmail } from "./ownerReview";
+import { handleReceivedCashFlow } from "./receivedCashFlow";
+import { handleOwnerReview, sendOwnerReviewAdminNotice, sendOwnerReviewEmail, sendOwnerReviewTest } from "./ownerReview";
 import { ownerReviewAccess, topUpReviewerCanAccess } from "../shared/dashboardAccess";
 import { replaceMeritInvoice, replacementRequest } from "./meritReplacement";
 import { readQuinStreetMonthly, syncQuinStreetMonthly } from "../shared/quinstreetMonthly";
@@ -33,10 +35,11 @@ import type { SetMediaPaymentMethodsPayload } from "../shared/mediaPaymentMethod
 import { handleAmexStatementApi } from "./amexStatements";
 import { fetchZohoWiseActivity, rejectZohoWiseCsvOverlap, zohoWiseStartDate } from "../shared/zohoWise";
 import { pendingInvoices } from "../shared/pendingInvoices";
-import { buildPartnerReportData, canSharePartnerUpdates } from "../shared/partnerUpdates";
+import { buildPartnerReportData, canSharePartnerUpdates, validPartnerRecipients, type PartnerReportKind } from "../shared/partnerUpdates";
 import { partnerRecipients, partnerSender } from "./partnerUpdateDelivery";
 import { fetchSlashCashbackActivity, fetchSlashDailyCardActivity, fetchSlashRejectedCardActivity } from "../shared/slashApi";
 import { buildTelegramSlashReport } from "./telegramSlashReport";
+import { getTelegramFlexCashbackReport } from "./telegramFlexCashbackReport";
 import { buildTelegramSlashCashbackReport } from "./telegramSlashCashbackReport";
 import { slashPreviousDayReportPeriod } from "./telegramSlashDailyPeriod";
 import { buildTelegramSlashRejectedCardsReport } from "./telegramSlashRejectedCardsReport";
@@ -73,6 +76,7 @@ import type {
   CreateRevenuePartnerPayload,
   CreateTeamPayload,
   CreateTransactionCategoryPayload,
+  DashboardSession,
   DashboardSnapshot,
   DataSource,
   DeleteInvoicesPayload,
@@ -101,6 +105,7 @@ import type {
   RevenuePartner,
   RevenuePullResult,
   RevenueRun,
+  RevolutEntity,
   SaveProfitDistributionAdjustmentPayload,
   SaveAiSettingsPayload,
   SaveCashFlowSnapshotPayload,
@@ -149,6 +154,7 @@ import {
   isTransactionCategoryForDirection,
   sanitizeStoredTransactionCategories,
   sanitizeStoredTransactionCategoryRules,
+  transactionClassificationBasis,
   transactionBusinessCategory,
   transactionNeedsCategoryReview
 } from "../shared/categories";
@@ -271,7 +277,7 @@ import {
   createBankAnalyticsJobIdentity
 } from "../shared/analyticsJob";
 import { transactionReviewBootstrap } from "../shared/transactionReview";
-import { financeOperatorCanAccess, mediaSpendReviewerCanAccess } from "../shared/dashboardAccess";
+import { financeOperatorCanAccess, mediaSpendReviewerCanAccess, previewTarget } from "../shared/dashboardAccess";
 import { handleManagementReportUpload } from "./managementReportUpload";
 import { buildTransactionCsv, transactionCsvFileName } from "../shared/transactionCsv";
 import {
@@ -1586,12 +1592,7 @@ function upsertPersistedTransaction(state: PersistedState, updated: Transaction)
         transaction.id === updated.id ? { ...transaction, ...updated } : transaction
       )
     : [updated, ...state.pendingBankTransactions];
-  if (
-    updated.source === "wise"
-    || updated.source === "revolut"
-    || updated.source === "slash"
-    || updated.source === "amex" || updated.source === "mercury"
-  ) {
+  if (isBankSource(updated.source)) {
     state.dirtyBankTransactionIds.add(updated.id);
   }
 }
@@ -2268,6 +2269,7 @@ function defaultBankDateRange(now = Date.now()): SlashTransactionDateRange {
 }
 
 interface TransactionPageOptions {
+  sourceChoices?: Set<string>;
   sources?: BankTransactionSource[];
   slashVirtualAccountId?: string;
   fromDate: string;
@@ -2375,7 +2377,8 @@ function normalizedActivityText(value: string | undefined): string {
 
 function transactionPageNeedsScopeScan(options: TransactionPageOptions): boolean {
   return Boolean(
-    options.sources?.length
+    options.sourceChoices
+    || options.sources?.length
     || options.search
     || options.revolutEntity
     || options.wiseEntity
@@ -2435,7 +2438,7 @@ function activitySortValue(
   }
   if (options.sortKey === "match") return transaction.categoryConfidence ?? 0;
   if (options.sortKey === "period") return transaction.date.slice(0, 7);
-  if (options.sortKey === "source") return transaction.source;
+  if (options.sortKey === "source") return transactionSourceLabel(transaction);
   return transaction.teamId ? teamsById.get(transaction.teamId)?.name : undefined;
 }
 
@@ -2478,6 +2481,7 @@ function filterAndSortActivity(
       : undefined;
     const team = transaction.teamId ? teamsById.get(transaction.teamId) : undefined;
     return normalizedActivityText([
+      transactionSourceLabel(transaction),
       transaction.merchantName,
       transaction.counterparty,
       transaction.description,
@@ -2507,34 +2511,63 @@ function filterAndSortActivity(
   });
 }
 
+async function readLmdStatementActivity(env: Env, options: TransactionPageOptions, maximum: number,
+  directory: { coverageFrom?: string; coverageThrough?: string }) {
+  const convex = getConvexClient(env);
+  const serviceToken = getConvexServiceToken(env);
+  const statements: Transaction[] = [];
+  if (!directory.coverageFrom || !directory.coverageThrough || directory.coverageFrom > options.fromDate
+    || directory.coverageThrough.slice(0, 10) < options.toDate) {
+    throw new ApiError(409, "Revolut LMD history is incomplete for these dates.");
+  }
+  let cursor: string | null = null;
+  const seenCursors = new Set<string>();
+  do {
+    const result: import("convex/server").PaginationResult<Transaction> = await convex.query(api.banking.getRevolutLmdActivityPage, {
+      serviceToken, fromDate: options.fromDate, toDate: options.toDate, paginationOpts: { cursor, numItems: bankMutationBatchSize }
+    });
+    statements.push(...result.page);
+    if (statements.length > maximum) throw new ApiError(422, "Select a shorter Revolut date range.");
+    cursor = result.isDone ? null : result.continueCursor;
+    if (!result.isDone && (!cursor || seenCursors.has(cursor))) throw new ApiError(503, "LMD history pagination did not advance.");
+    if (cursor) seenCursors.add(cursor);
+  } while (cursor);
+  return statements;
+}
+
 async function readRevolutEntityActivity(env: Env, options: TransactionPageOptions, primary: Transaction[], maximum: number) {
   const convex = getConvexClient(env);
   const serviceToken = getConvexServiceToken(env);
   const directory = await convex.query(api.banking.getRevolutActivityDirectory, { serviceToken });
-  const statements: Transaction[] = [];
-  if (options.revolutEntity !== "dn") {
-    if (!directory.coverageFrom || !directory.coverageThrough || directory.coverageFrom > options.fromDate
-      || directory.coverageThrough.slice(0, 10) < options.toDate) {
-      throw new ApiError(409, "Revolut LMD history is incomplete for these dates.");
-    }
-    let cursor: string | null = null;
-    const seenCursors = new Set<string>();
-    do {
-      const result: import("convex/server").PaginationResult<Transaction> = await convex.query(api.banking.getRevolutLmdActivityPage, {
-        serviceToken, fromDate: options.fromDate, toDate: options.toDate, paginationOpts: { cursor, numItems: bankMutationBatchSize }
-      });
-      statements.push(...result.page);
-      if (statements.length > maximum) throw new ApiError(422, "Select a shorter Revolut date range.");
-      cursor = result.isDone ? null : result.continueCursor;
-      if (!result.isDone && (!cursor || seenCursors.has(cursor))) throw new ApiError(503, "LMD history pagination did not advance.");
-      if (cursor) seenCursors.add(cursor);
-    } while (cursor);
-  }
+  const statements = options.revolutEntity === "dn" ? [] : await readLmdStatementActivity(env, options, maximum, directory);
   return revolutEntityActivity(options.revolutEntity!, primary, statements, new Map(directory.lmdAccounts.map(row => [row.id, row.name])));
+}
+
+async function identifyRevolutWallets(env: Env, rows: Transaction[], statementScope?: { options: TransactionPageOptions; maximum: number }): Promise<Transaction[]> {
+  if (!statementScope && !rows.some(row => row.source === "revolut" && row.accountId)) return rows;
+  const directory = await getConvexClient(env).query(api.banking.getRevolutActivityDirectory, {
+    serviceToken: getConvexServiceToken(env)
+  });
+  const owners = new Map<string, RevolutEntity>(directory.dnAccountIds.map(id => [id, "dn"]));
+  for (const account of directory.lmdAccounts) owners.set(account.id, "lmd");
+  const statements = statementScope ? await readLmdStatementActivity(env, statementScope.options, statementScope.maximum, directory) : [];
+  const outstanding = new Map(statements.map(row => [row.id, row]));
+  if (outstanding.size !== statements.length) throw new ApiError(503, "Duplicate LMD transactions in the selected period.");
+  const identified = rows.map(row => {
+    const owner = row.source === "revolut" && (outstanding.delete(row.id) ? "lmd" : row.accountId && owners.get(row.accountId));
+    return owner ? { ...row, revolutEntity: owner } : row;
+  });
+  for (const row of outstanding.values()) identified.push({ ...row, revolutEntity: "lmd", statementOnly: true });
+  return identified;
+}
+
+function needsLmdStatements(choices?: ReadonlySet<string>): boolean {
+  return Boolean(choices?.has("revolut:lmd") || choices?.has("revolut"));
 }
 
 async function collectActivityTransactions(env: Env, options: TransactionPageOptions, maximumTransactions = Infinity): Promise<{
   revolutPeriod?: TransactionPage["revolutPeriod"];
+  sourcePeriod?: TransactionPage["sourcePeriod"];
   directory: ActivityDirectory;
   transactions: Transaction[];
 }> {
@@ -2544,7 +2577,8 @@ async function collectActivityTransactions(env: Env, options: TransactionPageOpt
   const transactions: Transaction[] = [];
   const seenIds = new Set<string>();
   // Each selected bank uses its existing source/date index in saved storage.
-  for (const source of options.sources ?? [options.source]) {
+  const sources = options.sources ?? [options.source ?? (options.slashVirtualAccountId ? "slash" : undefined)];
+  for (const source of sources) {
     const seenCursors = new Set<string>();
     let cursor: string | null = null;
     do {
@@ -2552,7 +2586,7 @@ async function collectActivityTransactions(env: Env, options: TransactionPageOpt
         fromDate: options.fromDate,
         toDate: options.toDate,
         source,
-        direction: options.revolutEntity ? undefined : options.direction,
+        direction: options.revolutEntity || options.sourceChoices ? undefined : options.direction,
         order: "asc",
         cursor,
         limit: bankMutationBatchSize
@@ -2571,17 +2605,32 @@ async function collectActivityTransactions(env: Env, options: TransactionPageOpt
       }
     } while (cursor);
   }
-  const rows = options.revolutEntity ? await readRevolutEntityActivity(env, options, transactions, maximumTransactions) : transactions;
+  const rows = options.revolutEntity
+    ? await readRevolutEntityActivity(env, options, transactions, maximumTransactions)
+    : await identifyRevolutWallets(env, transactions, needsLmdStatements(options.sourceChoices) ? { options, maximum: maximumTransactions } : undefined);
   if (rows.length > maximumTransactions) throw new ApiError(422, "Too many transactions to export. Select a shorter date range.");
+  const choices = options.sourceChoices;
+  const scoped = choices ? rows.filter(row => matchesBankChoices(choices, row)) : rows;
   return {
     directory,
+    ...(choices ? { sourcePeriod: bankPeriodForTransactions(scoped) } : {}),
     ...(options.revolutEntity ? { revolutPeriod: bankPeriodForTransactions(rows) } : {}),
-    transactions: filterAndSortActivity(rows, options, directory)
+    transactions: filterAndSortActivity(scoped, options, directory)
   };
 }
 
+function selectedActivityCoverage(options: TransactionPageOptions, coverage: NonNullable<TransactionPage["coverage"]>) {
+  const choices = options.sourceChoices;
+  const lmdOnly = options.revolutEntity === "lmd" || (choices?.has("revolut:lmd")
+    && !choices.has("revolut") && !choices.has("revolut:dn") && !choices.has("revolut:unverified"));
+  return coverage.filter(item => (!options.sources || options.sources.includes(item.source)) && !(lmdOnly && item.source === "revolut"));
+}
+
 async function readScopedTransactionPage(env: Env, options: TransactionPageOptions): Promise<TransactionPage> {
-  if (!transactionPageNeedsScopeScan(options)) return readTransactionPage(env, options);
+  if (!transactionPageNeedsScopeScan(options)) {
+    const page = await readTransactionPage(env, options);
+    return { ...page, transactions: await identifyRevolutWallets(env, page.transactions) };
+  }
   const connections = await bankConnectionDirectory(env);
   const [collected, coverage] = await Promise.all([
     collectActivityTransactions(env, options),
@@ -2607,7 +2656,8 @@ async function readScopedTransactionPage(env: Env, options: TransactionPageOptio
     isDone,
     totalCount: collected.transactions.length,
     revolutPeriod: collected.revolutPeriod,
-    coverage: options.revolutEntity === "lmd" ? [] : options.sources ? coverage.filter(item => options.sources!.includes(item.source)) : coverage
+    sourcePeriod: collected.sourcePeriod,
+    coverage: selectedActivityCoverage(options, coverage)
   };
 }
 
@@ -3031,16 +3081,12 @@ async function loadPersisted(env: Env): Promise<PersistedState> {
 
 async function saveBankTransactionUpdates(
   env: Env,
-  state: PersistedState
+  state: PersistedState,
+  classificationBases?: ReadonlyMap<string, string>
 ): Promise<void> {
   const changed = state.pendingBankTransactions.filter(
     (transaction): transaction is Transaction & { source: BankTransactionSource } =>
-      (
-        transaction.source === "wise"
-        || transaction.source === "revolut"
-        || transaction.source === "slash"
-        || transaction.source === "amex" || transaction.source === "mercury"
-      )
+      isBankSource(transaction.source)
       && state.dirtyBankTransactionIds.has(transaction.id)
       && state.bankTransactionBaseline.get(transaction.id) !== JSON.stringify(transaction)
   );
@@ -3050,6 +3096,7 @@ async function saveBankTransactionUpdates(
       serviceToken: getConvexServiceToken(env),
       transactions: transactions.map((transaction) => ({
         id: transaction.id,
+        expectedClassification: classificationBases?.get(transaction.id),
         category: transaction.category,
         merchantName: transaction.merchantName,
         merchantKey: transaction.merchantKey,
@@ -3068,23 +3115,25 @@ async function saveBankTransactionUpdates(
         matchReason: transaction.matchReason
       }))
     });
-    await getConvexClient(env).mutation(api.banking.applyTeamAssignmentsBatch, {
-      serviceToken: getConvexServiceToken(env),
-      assignments: transactions.map((transaction) => ({
-        transactionId: transaction.id,
-        teamId: transaction.teamId ?? null
-      }))
-    });
-    await getConvexClient(env).mutation(api.banking.applyMatchedInvoiceAssignmentsBatch, {
-      serviceToken: getConvexServiceToken(env),
-      assignments: transactions.map((transaction) => ({
-        transactionId: transaction.id,
-        matchedInvoiceId: transaction.matchedInvoiceId ?? null,
-        invoiceMatchSource: transaction.invoiceMatchSource,
-        invoiceMatchConfidence: transaction.invoiceMatchConfidence,
-        invoiceMatchReason: transaction.invoiceMatchReason
-      }))
-    });
+    if (!classificationBases) {
+      await getConvexClient(env).mutation(api.banking.applyTeamAssignmentsBatch, {
+        serviceToken: getConvexServiceToken(env),
+        assignments: transactions.map((transaction) => ({
+          transactionId: transaction.id,
+          teamId: transaction.teamId ?? null
+        }))
+      });
+      await getConvexClient(env).mutation(api.banking.applyMatchedInvoiceAssignmentsBatch, {
+        serviceToken: getConvexServiceToken(env),
+        assignments: transactions.map((transaction) => ({
+          transactionId: transaction.id,
+          matchedInvoiceId: transaction.matchedInvoiceId ?? null,
+          invoiceMatchSource: transaction.invoiceMatchSource,
+          invoiceMatchConfidence: transaction.invoiceMatchConfidence,
+          invoiceMatchReason: transaction.invoiceMatchReason
+        }))
+      });
+    }
     for (const transaction of transactions) {
       state.bankTransactionBaseline.set(transaction.id, JSON.stringify(transaction));
       state.dirtyBankTransactionIds.delete(transaction.id);
@@ -5037,10 +5086,7 @@ async function autoCategorizeState(
       state.transactionCategories
     );
     if (
-      (transaction.source === "wise"
-        || transaction.source === "revolut"
-        || transaction.source === "slash"
-        || transaction.source === "amex" || transaction.source === "mercury")
+      isBankSource(transaction.source)
       && JSON.stringify(categorized) !== JSON.stringify(transaction)
     ) {
       state.dirtyBankTransactionIds.add(transaction.id);
@@ -5154,7 +5200,8 @@ async function autoCategorizeBankTransactions(
     transactionIds: candidates.map((transaction) => transaction.id),
     useAi
   });
-  await saveBankTransactionUpdates(env, state);
+  const bases = new Map(candidates.map(transaction => [transaction.id, transactionClassificationBasis(transaction)]));
+  await saveBankTransactionUpdates(env, state, bases);
   return summary;
 }
 
@@ -7236,7 +7283,7 @@ function transactionPageOptions(url: URL): TransactionPageOptions {
   const order = url.searchParams.get("order") ?? "desc";
   if (order !== "asc" && order !== "desc") throw new ApiError(400, "Transaction order is invalid");
   const revolutEntity = url.searchParams.get("revolutEntity");
-  if (revolutEntity !== null && (source !== "revolut" || !isRevolutEntityView(revolutEntity))) {
+  if (revolutEntity !== null && (rawSource.includes(":") || source !== "revolut" || !isRevolutEntityView(revolutEntity))) {
     throw new ApiError(400, "Revolut entity filter is invalid");
   }
   const mercuryEntity = url.searchParams.get("mercuryEntity");
@@ -7291,6 +7338,7 @@ function transactionPageOptions(url: URL): TransactionPageOptions {
   return {
     fromDate,
     toDate,
+    ...(rawSource.includes(":") ? { sourceChoices: new Set(selectedBankChoices(rawSource)) } : {}),
     ...(source ? { source } : {}),
     ...(sources ? { sources } : {}),
     ...(direction ? { direction } : {}),
@@ -7345,29 +7393,29 @@ function analyticsCategoryCompaniesOptions(url: URL): {
   };
 }
 
-async function getPartnerReportData(env: Env) {
+async function getPartnerReportData(env: Env, kind: PartnerReportKind) {
   const state = await loadPersisted(env);
   return buildPartnerReportData({
     asOf: new Date().toISOString(), cashFlowSnapshots: state.cashFlowSnapshots, fxRates: state.fxRates,
     invoices: assignMeritStyleDraftNumbers(state.invoices), paymentAllocations: state.paymentAllocations,
     providers: state.providers, receivables: state.manualReceivables
-  });
+  }, kind);
 }
 
 async function handleApi(
   request: Request,
   env: Env,
+  session: DashboardSession,
   executionContext?: { waitUntil(promise: Promise<unknown>): void }
 ): Promise<Response> {
   const url = new URL(request.url);
 
   try {
     if (url.pathname.startsWith("/api/manual-bank-transactions")) {
-      return (await handleManualBankApi(request, env, await getDashboardSession(request, env)))!;
+      return (await handleManualBankApi(request, env, session))!;
     }
     if (url.pathname.startsWith("/api/partner-updates")) {
-      const session = await getDashboardSession(request, env);
-      if (!session || session.role !== "administrator" || !canSharePartnerUpdates(session.username)) throw new ApiError(403, "Partner sharing requires administrator access for Ali, Ali M or Alaa.");
+      if (session.role !== "administrator" || !canSharePartnerUpdates(session.username)) throw new ApiError(403, "Partner sharing requires administrator access for Ali, Ali M or Alaa.");
       partnerSender(env, session.username);
       if (url.pathname === "/api/partner-updates" && request.method === "GET") return json({ recipients: partnerRecipients(env).map(user => user.username) });
       const match = url.pathname.match(/^\/api\/partner-updates\/([a-f0-9-]{36})(\/retry)?$/);
@@ -7380,11 +7428,19 @@ async function handleApi(
       }
       if (request.method !== "POST") throw new ApiError(405, "Method not allowed.");
       if (request.headers.get("Origin") !== url.origin) throw new ApiError(403, "Open partner sharing from this website.");
+
+      let input: unknown;
+      try { input = JSON.parse(new TextDecoder().decode(await boundedBytes(request.body, 1024))); }
+      catch { throw new ApiError(400, "Choose and confirm the recipients before sending."); }
+      if (!isRecord(input) || input.confirmed !== true) throw new ApiError(400, "Confirm the recipients before sending.");
       if (match[2]) return json(await job.retry(session.username), { status: 202 });
       const existing = await job.status();
       if (existing) return json(existing);
-      partnerRecipients(env);
-      return json(await job.start(match[1], session.username, await getPartnerReportData(env)), { status: 202 });
+      if (!validPartnerRecipients(input.recipients) || (input.reportKind !== "cash-flow" && input.reportKind !== "open-invoices")) {
+        throw new ApiError(400, "Choose and confirm the recipients before sending.");
+      }
+      partnerRecipients(env, input.recipients);
+      return json(await job.start(match[1], session.username, await getPartnerReportData(env, input.reportKind), input.recipients, input.reportKind), { status: 202 });
     }
     const redTrackResponse = await handleRedTrackApi(request, env);
     if (redTrackResponse) return redTrackResponse;
@@ -7437,6 +7493,7 @@ async function handleApi(
       return json({ ok: true });
     }
 
+    if (url.pathname === "/api/media-funding/flex-cognitive") return await handleCognitiveFunds(request, env, session);
     if (url.pathname === "/api/media-funding/companies" && request.method === "GET") {
       return json(await getConvexClient(env).query(api.mediaFunding.listSupplierCompanies, { serviceToken: getConvexServiceToken(env) }));
     }
@@ -7564,7 +7621,7 @@ async function handleApi(
         fromDate: options.fromDate,
         toDate: options.toDate
       });
-      const selectedCoverage = options.revolutEntity === "lmd" ? [] : options.sources ? coverage.filter(item => options.sources!.includes(item.source)) : coverage;
+      const selectedCoverage = selectedActivityCoverage(options, coverage);
       if (selectedCoverage.some(item => item.missingRanges.length > 0)) {
         throw new ApiError(409, "Bank history for the selected dates is incomplete. Wait for history sync to finish before downloading.");
       }
@@ -9151,12 +9208,9 @@ export async function handleTelegramCommand(
       }
       if (command === "amex") return "📥 Import Amex statements\n\nSend an Amex PDF or CSV here. Currency defaults to EUR; CSV dates are detected automatically, including Dutch Account Activity exports. For CSVs or unclear filenames, add a caption: /amex EUR 1234 (primary card’s last four digits). Use the same primary card on every upload. Add mdy or dmy to choose date order explicitly.\n\nClear statements import automatically; unclear PDF details are held for review in Banks → Amex. Originals are saved, existing classifications are kept, and duplicate rows are skipped.\n\n" + new URL("/?page=banks&bankView=amex&amexImport=open", env.PUBLIC_APP_URL);
       if (command === "share_updates") {
-        if (args) throw new ApiError(400, "Use /share_updates to send cash flow and open invoices to Amin, Sani, Ben, Ali, and Ali M.");
+        if (args) throw new ApiError(400, "Use /share_updates to choose recipients.");
         partnerSender(env, user.username);
-        partnerRecipients(env);
-        const id = crypto.randomUUID();
-        await env.PARTNER_UPDATES.getByName(id).start(id, user.username, await getPartnerReportData(env));
-        return `Preparing cash-flow and open-invoice PNGs for Amin, Sani, Ben, Ali, and Ali M. I’ll send you the delivery results.\n\n${new URL(`/?page=cash-flow&partnerUpdate=${id}`, env.PUBLIC_APP_URL)}`;
+        return `Choose a report, then select recipients and confirm in Finance Dash.\n\nCash flow: ${new URL("/?page=cash-flow&partnerShare=select", env.PUBLIC_APP_URL)}\n\nOpen invoices: ${new URL("/?page=cash-flow-invoices&partnerShare=select", env.PUBLIC_APP_URL)}`;
       }
       if (definition.input === "required" && !args) return telegramMissingInput(definition);
       return telegramBoundedText(await telegramActionCommand(env, command, args));
@@ -9180,6 +9234,61 @@ export async function handleTelegramCommand(
         : `⚠️ Couldn’t run /${parsed.command || "command"}`;
     return telegramBoundedText(`${heading}\n\n${message}`);
   }
+}
+
+async function handleDashboardRequest(request: Request, env: Env, session: DashboardSession, executionContext?: ExecutionContext) {
+  const url = new URL(request.url);
+  if (session.role === "owner" && !ownerReviewAccess(request)) return json({ message: "Owner dashboard access only" }, { status: 403 });
+  if (url.pathname === "/api/monthly-review/cash-flow") return handleReceivedCashFlow(request, env, session);
+  if (url.pathname.startsWith("/api/monthly-review/")) return handleOwnerReview(request, env, session);
+  if (session.role === "top-up-reviewer" && !topUpReviewerCanAccess(request)) {
+    return json({ message: "This account can access Top-up requests and Documents only" }, { status: 403 });
+  }
+  if (session.role === "transaction-reviewer" && !transactionReviewerCanAccess(request)) {
+    return json({ message: "This account can access bank transaction review only" }, { status: 403 });
+  }
+  if (session.role === "finance-operator" && !financeOperatorCanAccess(request)) {
+    return json({ message: "This account can access Banks, Documents, Analytics, and Management only" }, { status: 403 });
+  }
+  if (session.role === "media-spend-reviewer" && !mediaSpendReviewerCanAccess(request)) {
+    return json({ message: "This account can access Media Spend and provider assignments only" }, { status: 403 });
+  }
+  if (url.pathname === "/api/session" && request.method === "GET") {
+    return json(session);
+  }
+  if (url.pathname === "/api/transaction-review" && request.method === "GET") {
+    return json(transactionReviewBootstrap(await getSnapshot(env)));
+  }
+  const topUpResponse = await handleTopUpApi(request, env);
+  if (topUpResponse) return topUpResponse;
+  return handleApi(request, env, session, executionContext);
+}
+
+async function handleDashboardPreview(request: Request, env: Env, url: URL, context?: ExecutionContext) {
+  const page = /^\/preview\/([^/]+)\/?$/.exec(url.pathname);
+  const apiRoute = /^\/api\/preview\/([^/]+)\/(.+)$/.exec(url.pathname);
+  const target = previewTarget(page?.[1] ?? apiRoute?.[1] ?? "");
+  if (!target) return json({ message: "Preview not found" }, { status: 404 });
+  const session = await getDashboardSession(request, env, target);
+  if (!session) return json({ message: "Preview access denied" }, { status: 403 });
+  if (request.method !== "GET" && !(page && request.method === "HEAD")) {
+    return json({ message: "This dashboard preview is read-only." }, { status: 403 });
+  }
+
+  let response: Response;
+  if (apiRoute) {
+    url.pathname = "/api/" + apiRoute[2];
+    // Only the effective role is forwarded to the normal dashboard handler.
+    response = await handleDashboardRequest(new Request(url), env, session, context);
+  } else {
+    response = await env.ASSETS.fetch(new Request(new URL("/", url), request));
+  }
+  const headers = new Headers(response.headers);
+  headers.set("Cache-Control", "private, no-store");
+  if (page) {
+    headers.append("Content-Security-Policy", `connect-src ${url.origin}/api/preview/${target.toLowerCase()}/ blob:; form-action 'none'`);
+  }
+  return new Response(response.body, { status: response.status, headers });
 }
 
 export default {
@@ -9263,6 +9372,18 @@ export default {
       try { const value = JSON.parse(new TextDecoder().decode(await boundedBytes(request.body, 1024 * 1024))); if (await handleTopUpTelegram(value, env)) return json({ ok: true }); const update = telegramUpdate(value); if (update.message) await env.TELEGRAM_INBOX.getByName(`chat:${update.message.chatId}`).receive(value); return json({ ok: true }); }
       catch { return json({ message: "Update could not be accepted" }, { status: 503 }); }
     }
+    const testCorrection = new URL(request.url).pathname.match(/^\/api\/internal\/partner-updates\/([a-f0-9-]{36})\/test-correction$/);
+    if (testCorrection) {
+      if (!env.CONVEX_SERVICE_TOKEN || !await secureHeaderMatches(request.headers.get("Authorization"), `Bearer ${env.CONVEX_SERVICE_TOKEN}`)) return json({ message: "Unauthorized" }, { status: 401 });
+      const job = env.PARTNER_UPDATES.getByName(testCorrection[1]);
+      if (request.method === "GET") return json(await job.status());
+      if (request.method !== "POST") return json({ message: "Method not allowed" }, { status: 405 });
+      try {
+        const input: unknown = JSON.parse(new TextDecoder().decode(await boundedBytes(request.body, 1024)));
+        if (!isRecord(input) || !validPartnerRecipients(input.recipients)) return json({ message: "Confirm the original recipients." }, { status: 400 });
+        return json({ receipts: await job.correctTestUpdate(input.recipients) });
+      } catch { return json({ message: "Check the original delivery and correction receipts." }, { status: 409 }); }
+    }
     if (new URL(request.url).pathname === "/api/internal/telegram") {
       if (!env.CONVEX_SERVICE_TOKEN || !await secureHeaderMatches(request.headers.get("Authorization"), `Bearer ${env.CONVEX_SERVICE_TOKEN}`)) return json({ message: "Unauthorized" }, { status: 401 });
       try {
@@ -9303,7 +9424,9 @@ export default {
       await syncStatementRevolutLmd(env); return json({checked:true});
     }
     if (new URL(request.url).pathname === "/api/internal/revolut/authorize") return handleRevolutAuthorization(request, env);
+    if (new URL(request.url).pathname === "/api/internal/owner-review/test") return sendOwnerReviewTest(request, env);
     if (new URL(request.url).pathname === "/api/internal/owner-review/email") return sendOwnerReviewEmail(request, env);
+    if (new URL(request.url).pathname === "/api/internal/owner-review/admin-notice") return sendOwnerReviewAdminNotice(request, env);
     const publicTopUpResponse = await handlePublicTopUps(request, env);
     if (publicTopUpResponse) return publicTopUpResponse;
     if (new URL(request.url).pathname === "/api/internal/top-ups/setup") {
@@ -9322,38 +9445,33 @@ export default {
         return json({ ok: true });
       } catch (error) { return json({ message: "Top-up processing failed" }, { status: error instanceof WagnerNoticeError ? 424 : 502 }); }
     }
-    const authenticationResponse = await enforceSiteAuthentication(request, env);
+    const authenticationResponse = await enforceSiteAuthentication(request, env, {
+      onSessionActivity: (username, kind) => recordServerActivity(env, executionContext, username, kind, "Finance dashboard")
+    });
     if (authenticationResponse) return authenticationResponse;
 
     const url = new URL(request.url);
+    if (url.pathname.startsWith("/preview/") || url.pathname.startsWith("/api/preview/")) {
+      return handleDashboardPreview(request, env, url, executionContext);
+    }
     if (url.pathname.startsWith("/api/")) {
       const session = await getDashboardSession(request, env);
       if (!session) {
         return json({ message: "Authentication required" }, { status: 401 });
       }
-      if (session.role === "owner" && !ownerReviewAccess(request)) return json({ message: "Owner dashboard access only" }, { status: 403 });
-      if (url.pathname.startsWith("/api/monthly-review/")) return handleOwnerReview(request, env, session);
-      if (session.role === "top-up-reviewer" && !topUpReviewerCanAccess(request)) {
-        return json({ message: "This account can access Top-up requests and Documents only" }, { status: 403 });
+      if (url.pathname === "/api/activity-log" || url.pathname === "/api/activity-log/visit") {
+        return handleDashboardActivity(request, env, session);
       }
-      if (session.role === "transaction-reviewer" && !transactionReviewerCanAccess(request)) {
-        return json({ message: "This account can access bank transaction review only" }, { status: 403 });
+      const label = dashboardActionLabel(request);
+      if (!label) return handleDashboardRequest(request, env, session, executionContext);
+      let status = 500;
+      try {
+        const response = await handleDashboardRequest(request, env, session, executionContext);
+        status = response.status;
+        return response;
+      } finally {
+        await recordServerActivity(env, executionContext, session.username, "action", label, status);
       }
-      if (session.role === "finance-operator" && !financeOperatorCanAccess(request)) {
-        return json({ message: "This account can access Banks, Documents, Analytics, and Management only" }, { status: 403 });
-      }
-      if (session.role === "media-spend-reviewer" && !mediaSpendReviewerCanAccess(request)) {
-        return json({ message: "This account can access Media Spend and provider assignments only" }, { status: 403 });
-      }
-      if (url.pathname === "/api/session" && request.method === "GET") {
-        return json(session);
-      }
-      if (url.pathname === "/api/transaction-review" && request.method === "GET") {
-        return json(transactionReviewBootstrap(await getSnapshot(env)));
-      }
-      const topUpResponse = await handleTopUpApi(request, env);
-      if (topUpResponse) return topUpResponse;
-      return handleApi(request, env, executionContext);
     }
     if (isPublicTopUpPath(url.pathname)) {
       return fetchAppShell(env.ASSETS, request, "top-up");
@@ -9381,7 +9499,7 @@ export default {
         failures.push(error);
       }
       try {
-        await sendTelegramCashReportIfDue(env, controller.scheduledTime,
+        if (env.SLASH_SPEND_NOTIFICATIONS_ENABLED === "true") await sendTelegramCashReportIfDue(env, controller.scheduledTime,
           () => getTelegramSlashCashbackReport(env, controller.scheduledTime), "daily-slash-cashback");
       } catch (error) {
         console.error(JSON.stringify({ event: "telegram_slash_cashback_report_failed", scheduledTime: controller.scheduledTime, error: error instanceof Error ? error.message : String(error) }));
@@ -9392,6 +9510,15 @@ export default {
           () => getTelegramSlashRejectedCardsReport(env, controller.scheduledTime), "daily-slash-rejected-cards");
       } catch (error) {
         console.error(JSON.stringify({ event: "telegram_slash_rejected_cards_report_failed", scheduledTime: controller.scheduledTime, error: error instanceof Error ? error.message : String(error) }));
+        failures.push(error);
+      }
+      try {
+        if (env.FLEX_NOTIFICATIONS_ENABLED === "true") {
+          await sendTelegramCashReportIfDue(env, controller.scheduledTime, () =>
+            getTelegramFlexCashbackReport(getConvexClient(env), getConvexServiceToken(env), env, controller.scheduledTime), "daily-flex-cashback");
+        }
+      } catch (error) {
+        console.error(JSON.stringify({ event: "telegram_flex_cashback_report_failed", error: error instanceof Error ? error.message : String(error) }));
         failures.push(error);
       }
       try {

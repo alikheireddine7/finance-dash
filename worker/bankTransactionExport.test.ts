@@ -33,7 +33,7 @@ async function request(path: string, query = `${period}&source=slash,revolut`) {
     headers: { cookie: `__Host-finance_session=${token}` }
   }), env);
 }
-function storage(t: TestContext, options: { missing?: boolean; brokenCursor?: boolean; failSecondPage?: boolean } = {}) {
+function storage(t: TestContext, options: { missing?: boolean; brokenCursor?: boolean; failSecondPage?: boolean; transactions?: Transaction[] } = {}) {
   const calls: Array<{ path: string; args: Record<string, any> }> = [];
   t.mock.method(globalThis, "fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
     assert.equal(String(input), `${env.CONVEX_URL}/api/query`, "only saved Convex data may be read");
@@ -43,6 +43,7 @@ function storage(t: TestContext, options: { missing?: boolean; brokenCursor?: bo
     let value: unknown;
     if (body.path === "dashboard:getAnalyticsDirectory") value = { providers: [], teams: [], transactionCategories: [], documentedTransactionIds: [] };
     else if (body.path === "banking:getRevolutActivityDirectory") value = {
+      dnAccountIds: ["account"],
       lmdAccounts: [{ id: "lmd", name: "Test account" }], coverageFrom: "2025-01-01", coverageThrough: options.missing ? "2026-09-20" : "2026-10-01"
     };
     else if (body.path === "banking:getRevolutLmdActivityPage") value = {
@@ -54,7 +55,7 @@ function storage(t: TestContext, options: { missing?: boolean; brokenCursor?: bo
     ].filter(item => !args.source || item.source === args.source);
     else if (body.path === "banking:getActivityPage") {
       assert.equal(args.fromDate, "2026-09-01"); assert.equal(args.toDate, "2026-09-30");
-      const eligible = fixtures.filter(row => (!args.source || row.source === args.source) && row.date >= args.fromDate && row.date <= args.toDate);
+      const eligible = (options.transactions ?? fixtures).filter(row => (!args.source || row.source === args.source) && row.date >= args.fromDate && row.date <= args.toDate);
       const offset = Number(args.paginationOpts.cursor ?? 0);
       if (options.failSecondPage && offset > 0) throw new Error("Saved storage unavailable");
       const page = eligible.slice(offset, offset + 60);
@@ -65,6 +66,93 @@ function storage(t: TestContext, options: { missing?: boolean; brokenCursor?: bo
   });
   return calls;
 }
+
+test("all-bank and multi-bank pages identify Revolut wallet owners independently of names and counterparties", async t => {
+  const base = { ...rows[0], accountName: "Main", counterparty: "LoveMeDo B.V." };
+  const calls = storage(t, { transactions: [
+    { ...base, id: "a", accountId: "lmd" }, { ...base, id: "b", accountId: "unknown" },
+    { ...base, id: "c", accountId: "account" }, { ...base, id: "d", source: "slash", accountId: "lmd" }
+  ] });
+  const list = async (query: string) => {
+    const response = await request("", query);
+    assert.equal(response.status, 200);
+    return (await response.json() as TransactionPage).transactions;
+  };
+  const page = await list(period);
+  assert.deepEqual(page.map(row => row.revolutEntity), ["lmd", undefined, "dn", undefined]);
+  assert.ok(page.every(row => row.accountName === "Main"));
+  for (const order of ["asc", "desc"]) {
+    const sorted = await list(`${period}&source=slash,revolut&sort=source&order=${order}`);
+    assert.deepEqual(sorted.map(row => row.id), order === "asc" ? ["c", "a", "b", "d"] : ["d", "b", "a", "c"]);
+  }
+  assert.deepEqual((await list(`${period}&search=Revolut+LMD`)).map(row => row.id), ["a"]);
+  assert.equal(calls.filter(call => call.path === "banking:getRevolutLmdActivityPage").length, 0);
+});
+
+test("source search and sorting identify verified businesses and Amex accounts while preserving account filtering", async t => {
+  const base = { ...rows[0], accountName: "Checking", counterparty: "Supplier" };
+  storage(t, { transactions: [
+    { ...base, id: "a", source: "slash", slashEntity: "mojo", accountId: "cash" },
+    { ...base, id: "b", source: "slash", slashEntity: "coveragebird", accountId: "credit" },
+    { ...base, id: "c", source: "mercury", mercuryEntity: "coveragepro" },
+    { ...base, id: "d", source: "mercury", mercuryEntity: "coveragebird" },
+    { ...base, id: "e", source: "slash", mercuryEntity: "mojo" },
+    { ...base, id: "f", source: "flex", accountName: "Operating" },
+    { ...base, id: "g", source: "amex", accountName: "Amex •1003", cardLastFour: "1029" }
+  ] });
+  async function ids(query: string) {
+    const response = await request("", `${period}&${query}`);
+    assert.equal(response.status, 200);
+    return ((await response.json()) as TransactionPage).transactions.map(row => row.id);
+  }
+  assert.deepEqual(await ids("sort=source&order=asc"), ["g", "f", "d", "c", "b", "a", "e"]);
+  assert.deepEqual(await ids("sort=source&order=desc"), ["e", "a", "b", "c", "d", "f", "g"]);
+  assert.deepEqual(await ids("search=CoverageBird+LLC&accountId=credit"), ["b"]);
+  assert.deepEqual(await ids("search=Mercury+CoveragePro"), ["c"]);
+  assert.deepEqual(await ids("search=Slash+Unverified"), ["e"]);
+  assert.deepEqual(await ids("search=Flex+Mojo+Labs+LLC"), ["f"]);
+  assert.deepEqual(await ids("search=Amex+%E2%80%A21003"), ["g"]);
+});
+
+test("bank and company pairs scope pages, totals, groups and export before pagination", async t => {
+  const base = { ...rows[0], amount: 2, source: "revolut" as const };
+  storage(t, { transactions: [
+    { ...base, id: "dn", accountId: "account" }, { ...base, id: "unknown", accountId: "old" },
+    { ...base, id: "lmd-1", accountId: "lmd" }, { ...base, id: "mojo", source: "slash", slashEntity: "mojo" },
+    { ...base, id: "bird", source: "slash", slashEntity: "coveragebird" }
+  ] });
+  const query = `${period}&source=revolut:lmd,slash:mojo&sort=source&order=asc&limit=1`;
+  const first = await request("", query);
+  assert.equal(first.status, 200);
+  const page = await first.json() as TransactionPage;
+  assert.deepEqual(page.transactions.map(row => [row.id, row.revolutEntity, row.statementOnly]), [["lmd-1", "lmd", undefined]]);
+  assert.equal(page.totalCount, 2);
+  assert.deepEqual(page.sourcePeriod?.moneyOut.volume, { USD: 4 });
+  const second = await (await request("", `${query}&cursor=${page.continueCursor}`)).json() as TransactionPage;
+  assert.deepEqual(second.transactions.map(row => row.id), ["mojo"]);
+  assert.equal((await (await request("/summary", query)).json() as { transactionCount: number }).transactionCount, 2);
+  assert.deepEqual(((await (await request("/export", query)).json() as TransactionPage).transactions).map(row => row.id), ["lmd-1", "mojo"]);
+  const dn = await (await request("", `${period}&source=revolut:dn`)).json() as TransactionPage;
+  assert.deepEqual(dn.transactions.map(row => row.id), ["dn"]);
+  const unknown = await (await request("", `${period}&source=revolut:unverified`)).json() as TransactionPage;
+  assert.deepEqual(unknown.transactions.map(row => row.id), ["unknown"]);
+});
+
+test("pair selections include statement-only LMD activity and enforce its own coverage", async t => {
+  for (const missing of [false, true]) await t.test(`incomplete = ${missing}`, async child => {
+    storage(child, { transactions: [], missing });
+    for (const path of ["", "/export", "/summary"]) {
+      const result = await request(path, `${period}&source=revolut:lmd`);
+      assert.equal(result.status, missing ? 409 : 200);
+      if (!missing && path !== "/summary") {
+        const page = await result.json() as TransactionPage;
+        assert.deepEqual(page.transactions.map(row => [row.id, row.statementOnly]), [["lmd-1", true]]);
+      }
+    }
+    const dn = await request("", `${period}&source=revolut:dn`);
+    assert.equal(dn.status, 200);
+  });
+});
 
 test("multi-bank pages and summaries use both source indexes and retain date/category/sort filters", async t => {
   const calls = storage(t);

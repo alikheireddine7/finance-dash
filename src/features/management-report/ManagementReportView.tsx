@@ -1,3 +1,5 @@
+import { ResponsiveToolbarGroup } from "@/components/ui/filter-toolbar";
+import { PartnerBalances } from "../owner-review/PartnerBalances";
 import { FinanceReview } from "../owner-review/FinanceReview";
 import { BreakdownLink, ManagementBreakdown, ReportValueLink } from "./ManagementBreakdown";
 import { platformSpendRows, type BusinessReportMetric, type ReportBreakdownTarget } from "../../../shared/managementReportBreakdown";
@@ -84,7 +86,7 @@ function ManagementReportUpload({ apiBase, onImported }: { apiBase: string; onIm
     }} />
     <Button type="button" variant="outline" disabled={uploading} onClick={() => input.current?.click()} title="Upload a management report .xlsx workbook (up to 10 MB)">
       {uploading ? <Loader2 size={15} className="spin" aria-hidden="true" /> : <Upload size={15} aria-hidden="true" />}
-      {uploading ? "Importing workbook…" : "Upload report"}
+      <span>{uploading ? "Importing workbook…" : "Upload report"}</span>
     </Button>
     {error && <p className="inline-error" role="alert">{error}</p>}
   </div>;
@@ -166,7 +168,7 @@ function monthPeriodOptionLabel(value: string): string {
 function yearToDateOptionLabel(value: string): string {
   const date = new Date(`${value}T00:00:00`);
   const end = new Intl.DateTimeFormat("en-US", { month: "short", day: "numeric", year: "numeric" }).format(date);
-  return `Year to date · Jan 1–${end}`;
+  return `YTD · Jan 1–${end}`;
 }
 
 function valueTone(value: number): string {
@@ -581,14 +583,14 @@ function BusinessUnitTable({ selectedPeriod, units }: { selectedPeriod: SummaryP
 
   return (
     <section className="management-report-panel" aria-labelledby="management-report-units-title">
-      <div className="management-report-panel-header">
+      <div className="management-report-panel-header management-list-toolbar">
         <div className="management-report-panel-heading"><h3 id="management-report-units-title">Business unit snapshot</h3><p>Workbook-classified teams, offers, and affiliates.</p></div>
         <span className="management-report-source-badge">{visibleRows.length} of {periodUnitCount}</span>
-      </div>
-      <div className="management-report-filter-grid">
         <label className="management-report-field">Search<span className="management-report-search"><Search size={14} aria-hidden="true" /><Input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Business unit" /></span></label>
-        <label className="management-report-field">Type<NativeSelect value={type} onValueChange={(value) => setType(value as typeof type)}><NativeSelectOption value="all">All types</NativeSelectOption><NativeSelectOption value="team">Teams</NativeSelectOption><NativeSelectOption value="offer">Offers</NativeSelectOption><NativeSelectOption value="affiliate">Affiliates</NativeSelectOption></NativeSelect></label>
-        <label className="management-report-field">Status<NativeSelect value={status} onValueChange={(value) => setStatus(value as typeof status)}><NativeSelectOption value="all">All statuses</NativeSelectOption><NativeSelectOption value="active">Active</NativeSelectOption><NativeSelectOption value="inactive">Inactive</NativeSelectOption></NativeSelect></label>
+        <ResponsiveToolbarGroup filters label="Business unit filters" activeCount={Number(type !== "all") + Number(status !== "all")}>
+          <label className="management-report-field">Type<NativeSelect value={type} onValueChange={(value) => setType(value as typeof type)}><NativeSelectOption value="all">All types</NativeSelectOption><NativeSelectOption value="team">Teams</NativeSelectOption><NativeSelectOption value="offer">Offers</NativeSelectOption><NativeSelectOption value="affiliate">Affiliates</NativeSelectOption></NativeSelect></label>
+          <label className="management-report-field">Status<NativeSelect value={status} onValueChange={(value) => setStatus(value as typeof status)}><NativeSelectOption value="all">All statuses</NativeSelectOption><NativeSelectOption value="active">Active</NativeSelectOption><NativeSelectOption value="inactive">Inactive</NativeSelectOption></NativeSelect></label>
+        </ResponsiveToolbarGroup>
       </div>
       <div className="management-report-table-wrap">
         <table className="management-report-table">
@@ -923,17 +925,18 @@ function LedgerTab({ dashboard }: { dashboard: ManagementReportDashboard }) {
       {dashboard.bank.unconvertedEntryCount > 0 && <div className="management-report-summary-note warning"><TriangleAlert size={16} aria-hidden="true" /><span><strong>{wholeNumber.format(dashboard.bank.unconvertedEntryCount)} entries have no USD conversion.</strong> Native amounts remain visible and are excluded from USD totals.</span></div>}
       <BankAggregateTable aggregates={bankAggregates} />
       <section className="management-report-panel" aria-labelledby="management-report-ledger-title">
-        <div className="management-report-panel-header"><div className="management-report-panel-heading"><h3 id="management-report-ledger-title">Recent ledger entries</h3><p>Sanitized business fields only. Account, card, user, and full reference identifiers remain backend-only.</p></div><span className="management-report-source-badge">{visibleEntries.length} of {dashboard.bank.recentEntries.length}</span></div>
-        <div className="management-report-filter-grid">
+        <div className="management-report-panel-header management-list-toolbar"><div className="management-report-panel-heading"><h3 id="management-report-ledger-title">Recent ledger entries</h3><p>Sanitized business fields only. Account, card, user, and full reference identifiers remain backend-only.</p></div><span className="management-report-source-badge">{visibleEntries.length} of {dashboard.bank.recentEntries.length}</span>
           <label className="management-report-field">Search
             <span className="management-report-search"><Search size={14} aria-hidden="true" /><Input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Company, team, nature" /></span>
           </label>
-          <label className="management-report-field">Team / segment
-            <NativeSelect value={team} onValueChange={setTeam}><NativeSelectOption value="all">All teams</NativeSelectOption>{teamOptions.map((option) => <NativeSelectOption key={option} value={option}>{option}</NativeSelectOption>)}</NativeSelect>
-          </label>
-          <label className="management-report-field">Bank source
-            <NativeSelect value={bank} onValueChange={setBank}><NativeSelectOption value="all">All banks</NativeSelectOption>{bankOptions.map((option) => <NativeSelectOption key={option} value={option}>{option}</NativeSelectOption>)}</NativeSelect>
-          </label>
+          <ResponsiveToolbarGroup filters label="Ledger filters" activeCount={Number(team !== "all") + Number(bank !== "all")}>
+            <label className="management-report-field">Team / segment
+              <NativeSelect value={team} onValueChange={setTeam}><NativeSelectOption value="all">All teams</NativeSelectOption>{teamOptions.map((option) => <NativeSelectOption key={option} value={option}>{option}</NativeSelectOption>)}</NativeSelect>
+            </label>
+            <label className="management-report-field">Bank source
+              <NativeSelect value={bank} onValueChange={setBank}><NativeSelectOption value="all">All banks</NativeSelectOption>{bankOptions.map((option) => <NativeSelectOption key={option} value={option}>{option}</NativeSelectOption>)}</NativeSelect>
+            </label>
+          </ResponsiveToolbarGroup>
         </div>
         <div className="management-report-table-wrap">
           <table className="management-report-table">
@@ -1070,19 +1073,21 @@ export function ManagementReportView({ apiBase }: ManagementReportViewProps) {
   }
 
   if (error) {
-    return (
+    return (<>
+      {section === "ownership" && <PartnerBalances apiBase={apiBase} finance />}
       <section className="management-report-state error" role="alert">
         <div className="management-report-state-content"><span className="management-report-state-icon"><AlertCircle size={22} aria-hidden="true" /></span><h2>Management report unavailable</h2><p>{error}</p><Button type="button" variant="outline" onClick={() => setRequestVersion((version) => version + 1)}><RefreshCw size={15} aria-hidden="true" /> Try again</Button>{uploadControl}</div>
       </section>
-    );
+    </>);
   }
 
   if (!dashboard) {
-    return (
+    return (<>
+      <PartnerBalances apiBase={apiBase} finance />
       <section className="management-report-state">
         <div className="management-report-state-content"><span className="management-report-state-icon"><FileSpreadsheet size={22} aria-hidden="true" /></span><h2>No management report imported</h2>{uploadControl}</div>
       </section>
-    );
+    </>);
   }
 
   return (
@@ -1120,7 +1125,12 @@ export function ManagementReportView({ apiBase }: ManagementReportViewProps) {
         {section === "breakdown" && <ManagementBreakdown dashboard={dashboard} period={selectedPeriod} />}
         {section === "performance" && <PerformanceTab dashboard={dashboard} />}
         {section === "ledger" && <LedgerTab dashboard={dashboard} />}
-        {section === "ownership" && <OwnershipTab dashboard={dashboard} />}
+        {section === "ownership" && <>
+          <PartnerBalances apiBase={apiBase} finance />
+          <details className="partner-history"><summary>Period-end ownership report · {dashboard.ownership.reportLabel}</summary>
+            <OwnershipTab dashboard={dashboard} />
+          </details>
+        </>}
       </div>
     </section>
   );

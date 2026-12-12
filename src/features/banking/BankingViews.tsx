@@ -1,4 +1,4 @@
-import { useAmexStatementAccounts } from "./useAmexStatementAccounts";
+import type { StatementAccount } from "./useAmexStatementAccounts";
 import { ArrowDownRight, ArrowUpRight, Check, ChevronLeft, ChevronRight, CircleAlert, Coins, Edit3, Link2, Loader2, Plus, RefreshCw, Trash2, Wallet, X } from "lucide-react";
 import { type FormEvent, type ReactNode, useEffect, useMemo, useState } from "react";
 import { createPortal } from "react-dom";
@@ -12,7 +12,6 @@ import { Textarea } from "@/components/ui/textarea";
 import type {
   CreateHoldingPayload,
   DashboardSnapshot,
-  DataSource,
   Holding,
   HoldingAssetType,
   HoldingKind,
@@ -29,7 +28,7 @@ import type {
   BankCardGroupSummary,
   BankMerchantGroupSummary
 } from "../../../shared/bankMerchantGroups";
-import { bankSources, bankSourceMatches, selectedBankSources } from "../../../shared/banks";
+import { bankWalletOptions, bankSourceMatches, matchesBankChoices, selectedBankChoices, type BankSourceOption } from "../../../shared/banks";
 import { transactionBusinessCategory, transactionCategoryOptionsForDirection } from "../../../shared/categories";
 import {
   isInternalTransferTransaction,
@@ -38,10 +37,7 @@ import {
   transactionDescriptionLabel,
   transactionMovementLabel
 } from "../../../shared/transactionPresentation";
-import {
-  wiseEntityLabel,
-  wiseEntityShortLabel
-} from "../../../shared/wiseEntities";
+import { TransactionSourceBadge } from "./TransactionSourceBadge";
 import { SlashVirtualAccountFilter, slashVirtualAccountOptions, useSlashVirtualAccountFilter } from "./SlashVirtualAccountFilter";
 import {
   BankActivityViewToggle,
@@ -51,18 +47,6 @@ import {
   type BankActivityViewMode
 } from "./BankActivityViews";
 
-const transactionSources: Array<{ value: DataSource; label: string }> = [
-  { value: "wise", label: "Wise" },
-  { value: "revolut", label: "Revolut" },
-  { value: "slash", label: "Slash" },
-  { value: "amex", label: "Amex" },
-  { value: "mercury", label: "Mercury" },
-  { value: "flex", label: "Flex" },
-  { value: "merit", label: "Merit" },
-  { value: "manual", label: "Manual" },
-  { value: "tune", label: "TUNE" },
-  { value: "quinstreet", label: "QuinStreet" }
-];
 function money(value: number, currency = "USD"): string {
   return new Intl.NumberFormat("en-US", { style: "currency", currency, maximumFractionDigits: 2 }).format(value);
 }
@@ -77,11 +61,9 @@ function dateLabel(value: string): string {
   return new Intl.DateTimeFormat("en-US", { month: "short", day: "numeric", year: "numeric" }).format(date);
 }
 
-function sourceLabel(source: DataSource): string {
-  return transactionSources.find((item) => item.value === source)?.label ?? source;
-}
-
 export function AllBankTransactionsView({
+  sourceOptions,
+  statementAccounts,
   dashboard,
   providersById,
   rangeControls,
@@ -129,6 +111,8 @@ export function AllBankTransactionsView({
   onUpdateCategory,
   onMatchInvoice
 }: {
+  sourceOptions: BankSourceOption[];
+  statementAccounts: StatementAccount[];
   dashboard: DashboardSnapshot;
   providersById: Map<string, Provider>;
   rangeControls: ReactNode;
@@ -198,12 +182,13 @@ export function AllBankTransactionsView({
     () => new Map(dashboard.expenses.flatMap((expense) => expense.transactionId ? [[expense.transactionId, expense] as const] : [])),
     [dashboard.expenses]
   );
-  const statementAccounts = useAmexStatementAccounts(bankSourceMatches(source, "amex"));
+  const choices = useMemo(() => new Set(selectedBankChoices(source)), [source]);
   const accountOptions = useMemo(
-    () => [...dashboard.accounts.filter(account => account.revolutEntity !== "lmd"), ...statementAccounts]
-      .filter((item) => bankSources.some((bankSource) => bankSource.id === item.source))
-      .sort((left, right) => sourceLabel(left.source).localeCompare(sourceLabel(right.source)) || left.name.localeCompare(right.name)),
-    [dashboard.accounts, statementAccounts]
+    () => bankWalletOptions([
+      ...dashboard.accounts.filter(account => account.revolutEntity !== "lmd" || source.includes(":")),
+      ...statementAccounts
+    ].filter(account => matchesBankChoices(choices, { ...account, accountId: account.id }))),
+    [dashboard.accounts, statementAccounts, choices, source]
   );
   const virtualAccounts = useMemo(
     () => slashVirtualAccountOptions(dashboard.accounts),
@@ -267,10 +252,10 @@ export function AllBankTransactionsView({
       label: `${bankGroupType === "merchant" ? "Group" : bankGroupType === "card" ? "Card" : source === "slash" ? "Virtual account" : "Account"}: ${bankGroupLabel}`,
       onRemove: onClearBankGroup
     }] : []),
-    ...selectedBankSources(source).map(bank => ({
+    ...[...choices].map(bank => ({
       key: `source-${bank}`,
-      label: `Source: ${sourceLabel(bank)}`,
-      onRemove: () => setSource(selectedBankSources(source).filter(item => item !== bank).join(",") || "all")
+      label: `Source: ${sourceOptions.find(option => option.value === bank)?.label ?? bank}`,
+      onRemove: () => setSource([...choices].filter(item => item !== bank).join(",") || "all")
     })),
     ...(account === "all" ? [] : [{
       key: "account",
@@ -298,6 +283,10 @@ export function AllBankTransactionsView({
       onRemove: () => setOwner("all")
     }])
   ];
+
+  const bankResultLabel = totalCount === undefined
+    ? `${rows.length} transactions on this page`
+    : `${rows.length} of ${totalCount.toLocaleString("en-US")} matching transactions`;
 
   return (
     <section className="panel wide-panel">
@@ -352,21 +341,20 @@ export function AllBankTransactionsView({
             <ToolbarSearchField
               ariaLabel="Search all bank transactions"
               className="bank-toolbar-search"
-              placeholder="Search transactions"
+              placeholder="Search"
               value={query}
               onChange={setQuery}
             />
-            <FilterPopover activeCount={bankActiveFilters.filter(filter => !filter.key.startsWith("source-")).length} title="Bank transaction filters">
+            <FilterPopover activeCount={bankActiveFilters.length} title="Bank transaction filters">
               <FilterFieldGroup title="Transaction">
                 <label>
                   Account
                   <NativeSelect aria-label="Filter bank transactions by account" value={account} onValueChange={setAccount}>
                     <NativeSelectOption value="all">All accounts</NativeSelectOption>
                     {accountOptions
-                      .filter((item) => bankSourceMatches(source, item.source))
                       .map((item) => (
                         <NativeSelectOption key={item.id} value={item.id}>
-                          {selectedBankSources(source).length !== 1 ? `${sourceLabel(item.source)} · ${item.name}` : item.name}
+                          {item.name}
                         </NativeSelectOption>
                       ))}
                   </NativeSelect>
@@ -406,6 +394,19 @@ export function AllBankTransactionsView({
                   </NativeSelect>
                 </label>
               </FilterFieldGroup>
+              <ActiveFilterBar
+                filters={bankActiveFilters}
+                onClearAll={() => {
+                  onClearBankGroup();
+                  setSource("all");
+                  setAccount("all");
+                  setSlashVirtualAccount("all");
+                  setDirection("all");
+                  setCategory("all");
+                  setMatch("all");
+                  setOwner("all");
+                }}
+              />
             </FilterPopover>
             <BankActivityViewToggle value={activityView} onChange={setActivityView} virtualAccounts={source === "slash"} />
           </div>
@@ -415,28 +416,12 @@ export function AllBankTransactionsView({
           </div>
         </div>
       </div>
-      <ActiveFilterBar
-        filters={bankActiveFilters}
-        resultLabel={totalCount === undefined
-          ? `${rows.length} transactions on this page`
-          : `${rows.length} of ${totalCount.toLocaleString("en-US")} matching transactions`}
-        onClearAll={() => {
-          onClearBankGroup();
-          setSource("all");
-          setAccount("all");
-          setSlashVirtualAccount("all");
-          setDirection("all");
-          setCategory("all");
-          setMatch("all");
-          setOwner("all");
-        }}
-      />
+      <span className="screen-reader-only" role="status">{bankResultLabel}</span>
       {activityView === "transactions" ? <><div className="table-wrap">
         <table className="data-table modern-income-table unified-bank-table">
           <thead><tr>
             <SortableTableHead activeSortKey={sortKey} direction={sortDirection} onSort={requestSort} sortKey="date">Date</SortableTableHead>
             <SortableTableHead activeSortKey={sortKey} direction={sortDirection} onSort={requestSort} sortKey="source">Source</SortableTableHead>
-            <SortableTableHead activeSortKey={sortKey} direction={sortDirection} onSort={requestSort} sortKey="account">Account</SortableTableHead>
             <SortableTableHead activeSortKey={sortKey} direction={sortDirection} onSort={requestSort} sortKey="counterparty">Counterparty</SortableTableHead>
             <SortableTableHead activeSortKey={sortKey} direction={sortDirection} onSort={requestSort} sortKey="direction">Direction</SortableTableHead>
             <SortableTableHead activeSortKey={sortKey} direction={sortDirection} onSort={requestSort} sortKey="category">Category / company</SortableTableHead>
@@ -458,8 +443,11 @@ export function AllBankTransactionsView({
                 ? directionCategories
                 : [displayCategory, ...directionCategories];
               const voided = transaction.status === "voided";
-              return <tr key={transaction.id}><td>{dateLabel(transaction.date)}</td><td><div className="bank-source-labels"><span className={`bank-source-badge source-${transaction.source}`}>{sourceLabel(transaction.source)}</span>{transaction.source === "wise" && transaction.wiseEntity && <span className={`wise-entity-badge entity-${transaction.wiseEntity}`} title={wiseEntityLabel(transaction.wiseEntity)}>{wiseEntityShortLabel(transaction.wiseEntity)}</span>}</div></td><td><span>{transaction.slashVirtualAccountName ?? transaction.accountName}</span>{transaction.slashVirtualAccountName && <small>{transaction.accountName}</small>}</td><td className="counterparty-cell"><strong>{transactionCounterpartyLabel(transaction)}</strong><small>{transactionDescriptionLabel(transaction)}</small></td><td><span className={`direction-label ${internalTransfer ? "transfer" : transaction.direction}`}>{transaction.direction === "in" ? <ArrowUpRight size={14} /> : <ArrowDownRight size={14} />}{transactionMovementLabel(transaction)}</span></td><td><div className="unified-bank-classification-cell">{voided ? <span className="status-pill" title="Card authorization cancelled or reversed before settlement; no category is required.">Voided</span> : <NativeSelect aria-label={`Category for ${transaction.merchantName ?? transaction.counterparty}`} className="unified-bank-category-select" size="sm" value={displayCategory} onValueChange={(value) => setPendingOverride({ kind: "category", transaction, value })}>{categoryOptions.map((category) => <NativeSelectOption key={category} value={category}>{category}</NativeSelectOption>)}</NativeSelect>}{nonOperatingMovement ? <span className="status-pill">No company needed</span> : <NativeSelect aria-label={`Company for ${transaction.counterparty}`} className="unified-bank-company-select" size="sm" value={provider?.id ?? ""} onValueChange={(value) => { if (value) setPendingOverride({ kind: "company", transaction, value }); }}><NativeSelectOption value="" disabled>{transaction.direction === "in" ? "Optional client" : "Optional supplier"}</NativeSelectOption>{providerOptions.map((item) => <NativeSelectOption key={item.id} value={item.id}>{item.name}</NativeSelectOption>)}</NativeSelect>}</div></td><td className="amount">{money(transaction.amount, transaction.currency)}</td><td>{transaction.direction === "in" && !nonOperatingMovement && !expense && <Button className={`icon-button ${transaction.matchedInvoiceId ? "matched-action" : ""}`} type="button" title={transaction.matchedInvoiceId ? "Invoice matched — review or replace" : "Match to an existing invoice"} onClick={() => onMatchInvoice(transaction)}>{transaction.matchedInvoiceId ? <Check size={16} /> : <Link2 size={16} />}</Button>}</td></tr>;
-            }) : <tr><td colSpan={8}>{isLoading ? "Loading transactions…" : "No loaded transactions match these filters"}</td></tr>}
+              return <tr key={transaction.id}>
+                <td>{dateLabel(transaction.date)}</td>
+                <td><TransactionSourceBadge transaction={transaction} showBank /></td>
+                <td className="counterparty-cell"><strong>{transactionCounterpartyLabel(transaction)}</strong><small>{transactionDescriptionLabel(transaction)}</small></td><td><span className={`direction-label ${internalTransfer ? "transfer" : transaction.direction}`}>{transaction.direction === "in" ? <ArrowUpRight size={14} /> : <ArrowDownRight size={14} />}{transactionMovementLabel(transaction)}</span></td><td><div className="unified-bank-classification-cell">{voided ? <span className="status-pill" title="Card authorization cancelled or reversed before settlement; no category is required.">Voided</span> : <NativeSelect aria-label={`Category for ${transaction.merchantName ?? transaction.counterparty}`} className="unified-bank-category-select" size="sm" value={displayCategory} onValueChange={(value) => setPendingOverride({ kind: "category", transaction, value })}>{categoryOptions.map((category) => <NativeSelectOption key={category} value={category}>{category}</NativeSelectOption>)}</NativeSelect>}{nonOperatingMovement ? <span className="status-pill">No company needed</span> : <NativeSelect aria-label={`Company for ${transaction.counterparty}`} className="unified-bank-company-select" size="sm" value={provider?.id ?? ""} onValueChange={(value) => { if (value) setPendingOverride({ kind: "company", transaction, value }); }}><NativeSelectOption value="" disabled>{transaction.direction === "in" ? "Optional client" : "Optional supplier"}</NativeSelectOption>{providerOptions.map((item) => <NativeSelectOption key={item.id} value={item.id}>{item.name}</NativeSelectOption>)}</NativeSelect>}</div></td><td className="amount">{money(transaction.amount, transaction.currency)}</td><td>{transaction.direction === "in" && !nonOperatingMovement && !expense && <Button className={`icon-button ${transaction.matchedInvoiceId ? "matched-action" : ""}`} type="button" title={transaction.matchedInvoiceId ? "Invoice matched — review or replace" : "Match to an existing invoice"} onClick={() => onMatchInvoice(transaction)}>{transaction.matchedInvoiceId ? <Check size={16} /> : <Link2 size={16} />}</Button>}</td></tr>;
+            }) : <tr><td colSpan={7}>{isLoading ? "Loading transactions…" : "No loaded transactions match these filters"}</td></tr>}
           </tbody>
         </table>
       </div>

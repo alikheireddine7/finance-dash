@@ -1,3 +1,10 @@
+import { activePreview, dashboardApiBase as apiBase } from "@/lib/dashboard-preview";
+import { dashboardPageLabels, dashboardPages, type DashboardPage } from "../shared/dashboardActivity";
+import { PreviewPage } from "./features/preview/PreviewPage";
+import { Categories } from "@/features/settings/Categories";
+import { UrlStateLink } from "@/components/ui/url-state-link";
+import { ActivityLog } from "./features/activity-log/ActivityLog";
+import { useDashboardActivity } from "./features/activity-log/useDashboardActivity";
 import { canSharePartnerUpdates } from "../shared/partnerUpdates";
 import { mercuryEntities, mercuryEntityLabel, mercuryEntityViews, type MercuryEntityView } from "../shared/mercuryEntities";
 import { slashEntities, slashEntityLabel, slashEntityViews, type SlashEntityView } from "../shared/slashEntities";
@@ -6,24 +13,21 @@ import { TopUpsView, useTopUpSummary } from "@/features/top-ups/TopUpsView";
 import { ManualBankTransactions } from "@/features/banking/ManualBankTransactions";
 import { isManualOnlyBankSource, manualBankSources, type ManualBankSource } from "../shared/manualBankTransactions";
 import { ContractsView } from "@/features/contracts/ContractsView";
-import { useAmexStatementAccounts } from "./features/banking/useAmexStatementAccounts";
-import { AmexStatementImport } from "./features/banking/AmexStatementImport";
+import { useAmexStatementAccounts, type StatementAccount } from "./features/banking/useAmexStatementAccounts";
+import { AmexStatementImport, LatestAmexStatement } from "./features/banking/AmexStatementImport";
 import { fetchAnalyticsRange, type AnalyticsResponse } from "../shared/analyticsRequest";
 import { claimAutomaticHistoryRequests, waitForBankHistorySync } from "../shared/bankHistorySync";
 import { LinkedDocumentTransaction } from "./features/expenses/LinkedDocumentTransaction";
-import { revolutEntityViews, type RevolutEntityView, revolutEntities, revolutLabel, revolutBalanceIssue } from "../shared/revolutBalances";
-import { accountBalanceGroups } from "../shared/accountBalanceGroups";
+import { revolutEntityViews, type RevolutEntityView, revolutEntities, revolutLabel, revolutBalanceIssue, isCashCurrency } from "../shared/revolutBalances";
+import { accountBalanceGroups, accountBalanceRow, companyBalanceCards, pendingBalanceCompanies, slashVirtualBalanceRows } from "../shared/accountBalanceGroups";
 import { DocumentsView } from "@/features/expenses/DocumentsView";
 import {
-  ArrowDownUp,
   ArrowDownRight,
   ArrowUpRight,
   BadgeDollarSign,
   Banknote,
-  BookOpen,
   Building2,
   Check,
-  ChevronDown,
   ChevronLeft,
   ChevronRight,
   CircleAlert,
@@ -32,11 +36,9 @@ import {
   Download,
   FileText,
   FilePlus2,
-  Home,
   ReceiptText,
   Info,
   KeyRound,
-  Landmark,
   Link2,
   Loader2,
   LogOut,
@@ -48,14 +50,11 @@ import {
   RefreshCw,
   Save,
   Search,
-  Settings,
   ShieldCheck,
   Sparkles,
   Sun,
   Trash2,
-  TrendingUp,
   Upload,
-  UserRound,
   WalletCards,
   X
 } from "lucide-react";
@@ -74,9 +73,9 @@ import {
   useState
 } from "react";
 import { createPortal } from "react-dom";
-import { Button, buttonVariants } from "@/components/ui/button";
-import { UrlStateLink } from "@/components/ui/url-state-link";
-import { BankPeriodPicker, CalendarPeriodPicker } from "@/components/ui/calendar-period-picker";
+import { DashboardSidebar as Sidebar } from "@/components/DashboardSidebar";
+import { Button } from "@/components/ui/button";
+import { BankPeriodPicker, CalendarDatePicker, CalendarPeriodPicker } from "@/components/ui/calendar-period-picker";
 import { Checkbox } from "@/components/ui/checkbox";
 import { ActiveFilterBar, type ActiveFilter, FilterFieldGroup, FilterPopover, ToolbarSearchField } from "@/components/ui/filter-toolbar";
 import { AnimatedNumber, InfoPopover } from "@/components/ui/finance-visuals";
@@ -108,6 +107,7 @@ import type {
   CurrencyTotals,
   DataSource,
   DashboardSession,
+  AccountBalance,
   DashboardSnapshot,
   DeleteInvoicesPayload,
   DraftRevenueRunPayload,
@@ -157,7 +157,7 @@ import type {
   BankCardGroupSummary,
   BankMerchantGroupSummary
 } from "../shared/bankMerchantGroups";
-import { type BankSource, bankSourceLabel, bankSources, isBankSource, isBankSourceFilter, selectedBankSources, bankSourceMatches, isActiveBalanceSource } from "../shared/banks";
+import { type BankSource, bankSourceLabel, bankSources, isBankSource, isBankSourceFilter, bankSourceOptions, bankWalletOptions, selectedBankChoices, selectedBankSources, matchesBankChoices, bankSourceMatches, isActiveBalanceSource } from "../shared/banks";
 import { financeOperatingDate, shiftFinanceOperatingDate } from "../shared/operatingDate";
 import {
   isRequiredTransactionCategory,
@@ -184,8 +184,7 @@ import {
 } from "../shared/analyticsPeriod";
 import {
   profitDistributionAdjustmentId,
-  profitDistributionBucketLabels,
-  profitDistributionPartners
+  profitDistributionBucketLabels
 } from "../shared/distribution";
 import {
   hasNonZeroAccountBalance,
@@ -210,11 +209,11 @@ import {
 } from "../shared/transactionPresentation";
 import {
   wiseEntities,
-  wiseEntityLabel,
   wiseEntityShortLabel,
   wiseEntityViews,
   type WiseEntityView
 } from "../shared/wiseEntities";
+import { TransactionSourceBadge } from "@/features/banking/TransactionSourceBadge";
 import { AllBankTransactionsView, HoldingsView } from "@/features/banking/BankingViews";
 import {
   BankAccountActivityView,
@@ -228,9 +227,12 @@ import { exportBankTransactionsCsv } from "@/features/banking/exportTransactions
 import { BankSourceDropdown } from "@/features/banking/BankSourceDropdown";
 import { InvoicesView as IncomeInvoicesView, RevenueView as IncomeRevenueView } from "@/features/income/IncomeViews";
 import { ExpenseEditorDialog, ExpensesView } from "@/features/expenses/ExpensesView";
+import { ReviewTable } from "@/features/owner-review/ReviewDetails";
+import { PartnerBalances } from "@/features/owner-review/PartnerBalances";
+import { ReceivedCashFlow } from "@/features/owner-review/ReceivedCashFlow";
 import { OwnerDashboard } from "@/features/owner-review/OwnerDashboard";
 import { ManagementReportView } from "@/features/management-report/ManagementReportView";
-import { dashboardHomePage, dashboardPageAllowed } from "../shared/dashboardAccess";
+import { canRequestCognitiveFunds, dashboardHomePage, dashboardPageAllowed } from "../shared/dashboardAccess";
 import { CashFlowOpenInvoicesView, CashFlowPositionView } from "@/features/cash-flow/CashFlowViews";
 import { MediaFundingView } from "@/features/media-funding/MediaFundingView";
 import { MediaSpendView } from "@/features/media-spend/MediaSpendView";
@@ -238,9 +240,9 @@ import { RedTrackView } from "@/features/redtrack/RedTrackView";
 
 import { SlashVirtualAccountFilter, slashVirtualAccountOptions, useSlashVirtualAccountFilter } from "./features/banking/SlashVirtualAccountFilter";
 
-const apiBase = import.meta.env.VITE_API_BASE || "/api";
-const activeTabs = ["overview", "owner", "amin-preview", "management", "media-spend", "redtrack", "media-funding", "banks", "analytics", "distribution", "cash-flow", "cash-flow-invoices", "revenue", "invoices", "expenses", "documents", "top-ups", "contracts", "providers", "settings"] as const;
-type ActiveTab = (typeof activeTabs)[number];
+import "./dashboard-toolbars.css";
+
+type ActiveTab = DashboardPage;
 type BankTab = "all" | BankSource | ManualBankSource | "holdings";
 type ThemeMode = "light" | "dark";
 type SortDirection = "asc" | "desc";
@@ -249,6 +251,7 @@ type BankTransactionDateRange = {
   toDate: string;
 };
 type TransactionPageRequest = {
+  sourceFilter?: string;
   slashVirtualAccountId?: string;
   key: string;
   dateRange: BankTransactionDateRange;
@@ -271,6 +274,7 @@ type TransactionPageRequest = {
 };
 type BankPeriodActivityMetrics = Pick<BankPeriodSourceMetrics, "moneyIn" | "moneyOut">;
 type TransactionPageState = {
+  sourcePeriod?: BankPeriodActivityMetrics;
   revolutPeriod?: BankPeriodActivityMetrics;
   requestKey: string;
   transactions: Transaction[];
@@ -316,7 +320,6 @@ const themeStorageKey = "finance-dash-theme";
 const incomeAutomationReadStorageKey = "finance-dash-income-automation-read-at";
 const bankTabs: readonly BankTab[] = ["all", "wise", "revolut", "slash", "amex", "mercury", "flex", "kraken", "trust", "holdings"];
 const transactionSortKeys: readonly TransactionSortKey[] = [
-  "account",
   "amount",
   "category",
   "company",
@@ -403,6 +406,7 @@ const timezoneOptions = [
 ];
 
 function money(value: number, currency = "USD"): string {
+  if (!isCashCurrency(currency)) return value.toLocaleString("en-US", { maximumFractionDigits: 8 }) + " " + currency;
   return new Intl.NumberFormat("en-US", {
     style: "currency",
     currency,
@@ -419,11 +423,11 @@ function formatCurrencyTotals(totals: CurrencyTotals): string {
   return values.length > 0 ? values.map(([currency, total]) => money(total, currency)).join(" · ") : "—";
 }
 
-function formatUsdCurrencyTotal(totals: CurrencyTotals, rates: FxRate[], emptyValue = "—"): string {
+function formatUsdCurrencyTotal(totals: CurrencyTotals, rates: FxRate[], emptyValue = "—", partial = false): string {
   if (!hasCurrencyTotals(totals)) return emptyValue;
   const conversion = convertCurrencyTotalsToUsd(totals, rates);
   const amount = money(conversion.totalUsd, "USD");
-  return conversion.excludedCurrencies.length > 0 ? `Partial ${amount}` : amount;
+  return partial || conversion.excludedCurrencies.length > 0 ? `Partial ${amount}` : amount;
 }
 
 function nativeCurrencyBreakdown(totals: CurrencyTotals): string | undefined {
@@ -687,13 +691,16 @@ function App() {
   const [session, setSession] = useState<DashboardSession | null>(null);
   const [transactionReview, setTransactionReview] = useState<TransactionReviewBootstrap | null>(null);
   const [requestedTab, setActiveTab] = useUrlState<ActiveTab>("page", "overview", {
-    allowedValues: activeTabs,
+    allowedValues: dashboardPages,
     history: "push"
   });
   const activeTab = session && !dashboardPageAllowed(session.role, requestedTab, session.username) ? dashboardHomePage(session.role) : requestedTab;
   useEffect(() => {
     if (session && !dashboardPageAllowed(session.role, requestedTab, session.username)) setActiveTab(dashboardHomePage(session.role));
   }, [session, requestedTab, setActiveTab]);
+  useEffect(() => {
+    if (session) document.title = `${dashboardPageLabels[activeTab]} · Finance`;
+  }, [activeTab, session]);
   const [incomeAutomationReadAt, setIncomeAutomationReadAt] = useState<string | undefined>(() => {
     return window.localStorage.getItem(incomeAutomationReadStorageKey) ?? undefined;
   });
@@ -712,8 +719,8 @@ function App() {
   const [allBankSource, setAllBankSource] = useUrlState<string>("allBankSource", "all", {
     isValid: isBankSourceFilter
   });
-  const [mercuryEntityView] = useUrlState<MercuryEntityView>("mercuryEntity", "all", { allowedValues: mercuryEntityViews });
-  const [slashEntityView] = useUrlState<SlashEntityView>("slashEntity", "all", { allowedValues: slashEntityViews });
+  const [mercuryEntityView, resetMercuryEntityView] = useUrlState<MercuryEntityView>("mercuryEntity", "all", { allowedValues: mercuryEntityViews });
+  const [slashEntityView, resetSlashEntityView] = useUrlState<SlashEntityView>("slashEntity", "all", { allowedValues: slashEntityViews });
   const [revolutEntityView, setRevolutEntityView] = useUrlState<RevolutEntityView>("revolutEntity", "all", { allowedValues: revolutEntityViews });
   const [wiseEntityView, setWiseEntityView] = useUrlState<WiseEntityView>(
     "wiseEntity",
@@ -758,6 +765,8 @@ function App() {
     defaultSlashRange
   );
   const [isLoading, setIsLoading] = useState(true);
+  const pageReady = session && !isLoading && (dashboard || transactionReview || ["owner", "top-up-reviewer", "media-spend-reviewer"].includes(session.role));
+  useDashboardActivity(apiBase, pageReady && !activePreview ? session : null, activeTab);
   const [isSyncing, setIsSyncing] = useState(false);
   const [transactionPageState, setTransactionPageState] = useState<TransactionPageState>({
     requestKey: "",
@@ -823,6 +832,7 @@ function App() {
     const selectedSources = effectiveBankTab === "all" ? selectedBankSources(allBankSource) : [effectiveBankTab];
     const source = selectedSources.length === 1 ? selectedSources[0] : undefined;
     const sources = selectedSources.length > 1 ? selectedSources : undefined;
+    const sourceFilter = effectiveBankTab === "all" && allBankSource.includes(":") ? allBankSource : undefined;
     const direction = bankDirection !== "all" ? bankDirection : undefined;
     const dateRange = effectiveBankTab === "all"
       ? allBankDateRange
@@ -833,9 +843,9 @@ function App() {
           : source === "slash"
             ? slashDateRange
             : allBankDateRange;
-    const mercuryEntity = !isTransactionReviewer && source === "mercury" && mercuryEntityView !== "all" ? mercuryEntityView : undefined;
-    const slashEntity = !isTransactionReviewer && source === "slash" && slashEntityView !== "all" ? slashEntityView : undefined;
-    const wiseEntity = !isTransactionReviewer && source === "wise" && wiseEntityView !== "all" ? wiseEntityView : undefined;
+    const mercuryEntity = !isTransactionReviewer && effectiveBankTab === "mercury" && mercuryEntityView !== "all" ? mercuryEntityView : undefined;
+    const slashEntity = !isTransactionReviewer && effectiveBankTab === "slash" && slashEntityView !== "all" ? slashEntityView : undefined;
+    const wiseEntity = !isTransactionReviewer && effectiveBankTab === "wise" && wiseEntityView !== "all" ? wiseEntityView : undefined;
     const accountId = bankAccountFilter === "all" ? undefined : bankAccountFilter;
     const slashVirtualAccountId = !isTransactionReviewer && source === "slash" && slashVirtualAccountFilter !== "all"
       ? slashVirtualAccountFilter
@@ -847,6 +857,7 @@ function App() {
     const groupKey = groupType ? bankGroupKey : undefined;
     const request = {
       dateRange,
+      ...(sourceFilter ? { sourceFilter } : {}),
       ...(source ? { source } : {}),
       ...(sources ? { sources } : {}),
       ...(direction ? { direction } : {}),
@@ -937,7 +948,7 @@ function App() {
     return request;
   }, []);
 
-  const bankPeriodRange = !isTransactionReviewer && activeTab === "banks" && bankTab !== "holdings" && bankTab !== "revolut"
+  const bankPeriodRange = !isTransactionReviewer && activeTab === "banks" && bankTab !== "holdings" && bankTab !== "revolut" && !transactionPageRequest?.sourceFilter
     ? transactionPageRequest?.dateRange ?? null
     : null;
   const bankPeriodRangeKey = bankPeriodRange ? analyticsSnapshotKey(bankPeriodRange) : null;
@@ -1096,6 +1107,7 @@ function App() {
     });
     if (request.source) query.set("source", request.source);
     if (request.sources) query.set("source", request.sources.join(","));
+    if (request.sourceFilter) query.set("source", request.sourceFilter);
     if (request.direction) query.set("direction", request.direction);
     if (request.revolutEntity) query.set("revolutEntity", request.revolutEntity);
     if (request.wiseEntity) query.set("wiseEntity", request.wiseEntity);
@@ -1193,6 +1205,7 @@ function App() {
       previousCursors: current.requestKey === request.key ? current.previousCursors : [],
       continueCursor: current.requestKey === request.key ? current.continueCursor : null,
       isDone: current.requestKey === request.key ? current.isDone : false,
+      sourcePeriod: current.requestKey === request.key ? current.sourcePeriod : undefined,
       revolutPeriod: current.requestKey === request.key ? current.revolutPeriod : undefined,
       totalCount: current.requestKey === request.key ? current.totalCount : undefined,
       isLoading: true,
@@ -1214,11 +1227,12 @@ function App() {
         continueCursor: page.continueCursor,
         isDone: page.isDone,
         totalCount: page.totalCount,
+        sourcePeriod: page.sourcePeriod,
         revolutPeriod: page.revolutPeriod,
         isLoading: false,
         error: null
       });
-      if (!isTransactionReviewer && navigation === "reset") {
+      if (!activePreview && !isTransactionReviewer && navigation === "reset") {
         const requests = claimAutomaticHistoryRequests(page.coverage, request.dateRange, historicalSyncRequestKeysRef.current);
         if (requests.length > 0) {
           historicalSyncAbortRef.current?.abort();
@@ -2143,7 +2157,7 @@ function App() {
 
   function changeBankSourceSelection(value: string): void {
     const sources = selectedBankSources(value);
-    const nextBank = sources.length === 1 ? sources[0] : "all";
+    const nextBank = sources.length === 1 && !value.includes(":") ? sources[0] : "all";
     const period = transactionPageRequestRef.current?.dateRange;
     if (period) {
       if (nextBank === "wise") setWiseDateRange(period);
@@ -2151,6 +2165,10 @@ function App() {
       else if (nextBank === "slash") setSlashDateRange(period);
       else setAllBankDateRange(period);
     }
+    setWiseEntityView("all");
+    setRevolutEntityView("all");
+    resetMercuryEntityView("all");
+    resetSlashEntityView("all");
     setAllBankSource(value);
     setBankAccountFilter("all");
     clearBankGroupDrilldown();
@@ -2184,6 +2202,27 @@ function App() {
     if (fromDate) setAllBankDateRange({ fromDate, toDate: financeOperatingDate() });
   }
 
+  const sidebar = session && (
+      <Sidebar
+        activeTab={activeTab}
+        role={session.role}
+        username={session.username}
+        incomeAutomationUnreadCount={incomeAutomationUnreadCount}
+        topUpPendingCount={topUpPendingCount}
+        themeMode={themeMode}
+        onToggleTheme={toggleThemeMode}
+        onSync={syncNow}
+        isSyncing={isSyncing}
+      />
+  );
+  if (session && (activeTab === "preview" || activeTab === "activity-log" || activeTab === "cash-flow-received")) {
+    return <main className="app-shell">{sidebar}<div className="main-column" id="dashboard-content" tabIndex={-1}><div className="route-stage" key={activeTab}>
+      {activeTab === "preview" && <PreviewPage />}
+      {activeTab === "activity-log" && <ActivityLog apiBase={apiBase} />}
+      {activeTab === "cash-flow-received" && <ReceivedCashFlow apiBase={apiBase} />}
+    </div></div></main>;
+  }
+
   if (isLoading) {
     return (
       <main className="loading-screen" role="status" aria-live="polite">
@@ -2197,7 +2236,7 @@ function App() {
   }
 
   if (session && (session.role === "owner" || activeTab === "amin-preview")) {
-    return <OwnerDashboard apiBase={apiBase} username={session.username} previewAmin={activeTab === "amin-preview"}
+    return <OwnerDashboard apiBase={apiBase} username={session.username} previewAmin={activeTab === "amin-preview"} distribution={activeTab === "distribution"}
       themeToggle={<ThemeToggle themeMode={themeMode} onToggle={toggleThemeMode} />} />;
   }
 
@@ -2247,7 +2286,7 @@ function App() {
   }
 
   if (session?.role === "top-up-reviewer") {
-    return <main className="app-shell"><Sidebar activeTab={activeTab} role={session.role} username={session.username} incomeAutomationUnreadCount={0} topUpPendingCount={topUpPendingCount} themeMode={themeMode} onToggleTheme={toggleThemeMode} onSync={async () => {}} isSyncing={false} /><div className="main-column"><div className="route-stage" key={activeTab}>
+    return <main className="app-shell"><Sidebar activeTab={activeTab} role={session.role} username={session.username} incomeAutomationUnreadCount={0} topUpPendingCount={topUpPendingCount} themeMode={themeMode} onToggleTheme={toggleThemeMode} onSync={async () => {}} isSyncing={false} /><div className="main-column" id="dashboard-content" tabIndex={-1}><div className="route-stage" key={activeTab}>
       {activeTab === "documents" ? <DocumentsView apiBase={apiBase} /> : <TopUpsView apiBase={apiBase} />}
     </div></div></main>;
   }
@@ -2255,17 +2294,21 @@ function App() {
   if (session?.role === "media-spend-reviewer") {
     return (
       <main className="transaction-reviewer-shell">
-        <header className="transaction-reviewer-header">
+        <header className="transaction-reviewer-header media-reviewer-header">
           <div className="transaction-reviewer-brand"><Banknote size={20} /><strong>Finance</strong></div>
+          <nav aria-label="Media finance" className="segmented-control media-reviewer-navigation">
+            <button type="button" className={activeTab === "media-spend" ? "active" : ""} aria-current={activeTab === "media-spend" ? "page" : undefined} onClick={() => setActiveTab("media-spend")}>Media spend</button>
+            <button type="button" className={activeTab === "media-funding" ? "active" : ""} aria-current={activeTab === "media-funding" ? "page" : undefined} onClick={() => setActiveTab("media-funding")}>Provider funds</button>
+          </nav>
           <div className="transaction-reviewer-account">
             <span>{session.username}</span>
             <ThemeToggle themeMode={themeMode} onToggle={toggleThemeMode} />
-            <a className="secondary-button transaction-reviewer-logout" href="/logout"><LogOut aria-hidden="true" size={15} /> Log out</a>
+            {!activePreview && <a className="secondary-button transaction-reviewer-logout" href="/logout"><LogOut aria-hidden="true" size={15} /> Log out</a>}
           </div>
         </header>
         <div className="transaction-reviewer-content">
           {activeTab === "media-funding"
-            ? <MediaFundingView apiBase={apiBase} restricted onOpenMediaSpend={() => setActiveTab("media-spend")} />
+            ? <MediaFundingView apiBase={apiBase} restricted showCognitiveFunds={canRequestCognitiveFunds(session.role, session.username)} readOnlyPreview={!!activePreview} onOpenMediaSpend={() => setActiveTab("media-spend")} />
             : <MediaSpendView apiBase={apiBase} onOpenProviderBalances={() => setActiveTab("media-funding")} />}
         </div>
       </main>
@@ -2321,18 +2364,8 @@ function App() {
     .map((status) => status.label);
   return (
     <main className="app-shell">
-      <Sidebar
-        activeTab={activeTab}
-        role={session.role}
-        username={session.username}
-        incomeAutomationUnreadCount={incomeAutomationUnreadCount}
-        topUpPendingCount={topUpPendingCount}
-        themeMode={themeMode}
-        onToggleTheme={toggleThemeMode}
-        onSync={syncNow}
-        isSyncing={isSyncing}
-      />
-      <div className="main-column">
+      {sidebar}
+      <div className="main-column" id="dashboard-content" tabIndex={-1}>
         {(error || notice) && (
           <div className={error ? "toast error" : "toast"} role={error ? "alert" : "status"} aria-live={error ? "assertive" : "polite"}>
             {error ? <CircleAlert size={16} /> : <Check size={16} />}
@@ -2366,7 +2399,7 @@ function App() {
                 <span>Cash & wallets</span>
                 <small>{groupedHoldingMoney(dashboard.holdings)}</small>
               </article>
-              <article className="liability">
+              <article className="liability" data-has-debt={Object.values(cardLiabilities).some(amount => amount > 0)}>
                 <InfoPopover label="card debt"><span>Card debt is shown for visibility but is not deducted from available liquidity.</span></InfoPopover>
                 <strong><AnimatedNumber animationKey="overview-card-liabilities" value={formatUsdCurrencyTotal(cardLiabilities, dashboard.fxRates, money(0))} /></strong>
                 <span>Card debt · not deducted</span>
@@ -2488,6 +2521,7 @@ function App() {
           onOpenAccountGroup={(group) => openBankActivityGroup("account", group.key, group.accountName)}
           revolutEntityView={revolutEntityView}
           setRevolutEntityView={setRevolutEntityView}
+          sourcePeriod={transactionPageIsCurrent ? transactionPageState.sourcePeriod : undefined}
           revolutPeriod={transactionPageIsCurrent ? transactionPageState.revolutPeriod : undefined}
           wiseEntityView={wiseEntityView}
           setWiseEntityView={setWiseEntityView}
@@ -2578,7 +2612,13 @@ function App() {
       )}
 
       {activeTab === "distribution" && (
-        <DistributionView dashboard={dashboard} onSaveAdjustment={saveProfitDistributionAdjustment} />
+        <div className="distribution-page">
+          <PartnerBalances apiBase={apiBase} finance title="Distribution" />
+          <details className="panel owner-publish">
+            <summary>Monthly estimates and adjustments</summary>
+            <DistributionEstimates dashboard={dashboard} onSaveAdjustment={saveProfitDistributionAdjustment} />
+          </details>
+        </div>
       )}
 
       {activeTab === "revenue" && (
@@ -2883,7 +2923,7 @@ function TransactionReviewerWorkspace({
         <div className="transaction-reviewer-account">
           <span>{session.username}</span>
           <ThemeToggle themeMode={themeMode} onToggle={toggleThemeMode} />
-          <a className="secondary-button transaction-reviewer-logout" href="/logout"><LogOut aria-hidden="true" size={15} /> Log out</a>
+          {!activePreview && <a className="secondary-button transaction-reviewer-logout" href="/logout"><LogOut aria-hidden="true" size={15} /> Log out</a>}
         </div>
       </header>
       <div className="transaction-reviewer-content">
@@ -2912,7 +2952,7 @@ function TransactionReviewerWorkspace({
                 <ToolbarSearchField
                   ariaLabel="Search bank transactions"
                   className="bank-toolbar-search"
-                  placeholder="Search transactions"
+                  placeholder="Search"
                   value={searchTerm}
                   onChange={setSearchTerm}
                 />
@@ -2921,7 +2961,7 @@ function TransactionReviewerWorkspace({
                     <label>Account
                       <NativeSelect aria-label="Filter transactions by account" value={account} onValueChange={setAccount}>
                         <NativeSelectOption value="all">All accounts</NativeSelectOption>
-                        {accountOptions.map((item) => <NativeSelectOption key={item.id} value={item.id}>{source === "all" ? `${sourceLabel(item.source)} · ${item.name}` : item.name}</NativeSelectOption>)}
+                        {accountOptions.map((item) => <NativeSelectOption key={item.id} value={item.id}>{item.name}</NativeSelectOption>)}
                       </NativeSelect>
                     </label>
                     <label>Direction
@@ -3028,284 +3068,6 @@ function ThemeToggle({ themeMode, onToggle }: { themeMode: ThemeMode; onToggle: 
   );
 }
 
-function SidebarActions({
-  id,
-  open,
-  themeMode,
-  onToggleOpen,
-  onToggleTheme,
-  onSync,
-  isSyncing,
-  mobile = false,
-  canSync = true
-}: {
-  canSync?: boolean;
-  id: string;
-  open: boolean;
-  themeMode: ThemeMode;
-  onToggleOpen: () => void;
-  onToggleTheme: () => void;
-  onSync: () => Promise<void>;
-  isSyncing: boolean;
-  mobile?: boolean;
-}) {
-  const nextTheme = themeMode === "dark" ? "light" : "dark";
-  const menuId = `${id}-menu`;
-  return (
-    <div className={`sidebar-actions-group ${mobile ? "mobile-sidebar-actions" : ""}`}>
-      <Button
-        aria-controls={menuId}
-        aria-expanded={open}
-        className="sidebar-actions-trigger"
-        data-testid={`${id}-trigger`}
-        onClick={onToggleOpen}
-        type="button"
-      >
-        <UserRound aria-hidden="true" size={16} />
-        <span>Account</span>
-        <ChevronDown aria-hidden="true" className={open ? "open" : ""} size={15} />
-      </Button>
-      {open && (
-        <div className="sidebar-actions-list" data-testid={`${id}-menu`} id={menuId}>
-          <Button
-            aria-label={`Switch to ${nextTheme} mode`}
-            className="sidebar-action-item"
-            onClick={onToggleTheme}
-            title={`Switch to ${nextTheme} mode`}
-            type="button"
-          >
-            {themeMode === "dark" ? <Sun aria-hidden="true" size={15} /> : <Moon aria-hidden="true" size={15} />}
-            <span>{nextTheme === "dark" ? "Dark mode" : "Light mode"}</span>
-          </Button>
-          {canSync && <Button
-            aria-label="Refresh and sync dashboard data"
-            className="sidebar-action-item"
-            disabled={isSyncing}
-            onClick={() => void onSync()}
-            title="Import current bank activity and refresh dashboard data"
-            type="button"
-          >
-            {isSyncing ? <Loader2 aria-hidden="true" className="spin" size={15} /> : <RefreshCw aria-hidden="true" size={15} />}
-            <span>{isSyncing ? "Syncing" : "Sync data"}</span>
-          </Button>}
-          <a className="sidebar-action-item sidebar-logout-action" href="/logout">
-            <LogOut aria-hidden="true" size={15} />
-            <span>Log out</span>
-          </a>
-        </div>
-      )}
-    </div>
-  );
-}
-
-function Sidebar({
-  activeTab,
-  role,
-  username,
-  incomeAutomationUnreadCount,
-  topUpPendingCount,
-  themeMode,
-  onToggleTheme,
-  onSync,
-  isSyncing
-}: {
-  activeTab: ActiveTab;
-  role: DashboardSession["role"];
-  username: string;
-  incomeAutomationUnreadCount: number;
-  topUpPendingCount: number | null;
-  themeMode: ThemeMode;
-  onToggleTheme: () => void;
-  onSync: () => Promise<void>;
-  isSyncing: boolean;
-}) {
-  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
-  const [actionsMenuOpen, setActionsMenuOpen] = useState(false);
-  const sidebarRef = useRef<HTMLElement>(null);
-  type SidebarItem = { id: ActiveTab; label: string; icon: React.ReactNode };
-  const primaryItems: SidebarItem[] = [
-    { id: "overview", label: "Overview", icon: <Home size={17} /> },
-    { id: "analytics", label: "Analytics", icon: <PieChart size={17} /> },
-    { id: "media-spend", label: "Media spend", icon: <BadgeDollarSign size={17} /> },
-    { id: "banks", label: "Banks", icon: <Landmark size={17} /> },
-  ];
-  const operationsItems: SidebarItem[] = [
-    { id: "management", label: "Management", icon: <BookOpen size={17} /> },
-    { id: "amin-preview", label: "Preview Amin’s dashboard", icon: <UserRound size={17} /> },
-    { id: "distribution", label: "Distribution", icon: <CircleDollarSign size={17} /> }
-  ];
-  const accountingItems: SidebarItem[] = [
-    { id: "revenue", label: "Revenue", icon: <BadgeDollarSign size={17} /> },
-    { id: "redtrack", label: "RedTrack", icon: <TrendingUp size={17} /> },
-    { id: "invoices", label: "Invoices", icon: <FileText size={17} /> },
-    { id: "expenses", label: "Expenses", icon: <ReceiptText size={17} /> },
-    { id: "top-ups", label: "Top-up requests", icon: <CircleDollarSign size={17} /> },
-    { id: "documents", label: "Documents", icon: <FileText size={17} /> }
-  ];
-  const cashFlowItems: SidebarItem[] = [
-    { id: "cash-flow", label: "Position", icon: <WalletCards size={17} /> },
-    { id: "cash-flow-invoices", label: "Open invoices", icon: <FileText size={17} /> },
-    { id: "media-funding", label: "Provider funds", icon: <CircleDollarSign size={17} /> }
-  ];
-  const workspaceItems: SidebarItem[] = [
-    { id: "providers", label: "Companies", icon: <Building2 size={17} /> },
-    { id: "contracts", label: "Contracts", icon: <FileText size={17} /> },
-    { id: "settings", label: "Settings", icon: <Settings size={17} /> }
-  ];
-  const activeItem = [...primaryItems, ...cashFlowItems, ...accountingItems, ...operationsItems, ...workspaceItems]
-    .find((item) => item.id === activeTab) ?? primaryItems[0];
-
-  useEffect(() => {
-    if (!mobileMenuOpen && !actionsMenuOpen) return;
-
-    function closeOnOutsidePress(event: PointerEvent) {
-      if (!sidebarRef.current?.contains(event.target as Node)) {
-        setMobileMenuOpen(false);
-        setActionsMenuOpen(false);
-      }
-    }
-
-    function closeOnEscape(event: KeyboardEvent) {
-      if (event.key === "Escape") {
-        setMobileMenuOpen(false);
-        setActionsMenuOpen(false);
-      }
-    }
-
-    document.addEventListener("pointerdown", closeOnOutsidePress);
-    document.addEventListener("keydown", closeOnEscape);
-    return () => {
-      document.removeEventListener("pointerdown", closeOnOutsidePress);
-      document.removeEventListener("keydown", closeOnEscape);
-    };
-  }, [actionsMenuOpen, mobileMenuOpen]);
-
-  function closeNavigationMenus() {
-    setMobileMenuOpen(false);
-    setActionsMenuOpen(false);
-  }
-
-  function navigationLink(item: SidebarItem, nested = false, mobile = false) {
-    if (!dashboardPageAllowed(role, item.id, username)) return null;
-    const unreadCount = item.id === "revenue" ? incomeAutomationUnreadCount : item.id === "top-ups" ? topUpPendingCount ?? 0 : 0;
-    return (
-      <UrlStateLink
-        key={item.id}
-        stateKey="page"
-        value={item.id}
-        defaultValue="overview"
-        aria-label={unreadCount > 0 ? `${item.label}, ${unreadCount} ${item.id === "top-ups" ? "requests awaiting action" : `unread automation ${unreadCount === 1 ? "update" : "updates"}`}` : item.label}
-        className={`${buttonVariants()} ${activeTab === item.id ? "active" : ""} ${nested ? "nested" : ""} ${unreadCount > 0 ? "has-meta" : ""}`}
-        onNavigate={closeNavigationMenus}
-        aria-current={activeTab === item.id ? "page" : undefined}
-        role={mobile ? "menuitem" : undefined}
-        title={item.label}
-      >
-        {item.icon}
-        <span>{item.label}</span>
-        {unreadCount > 0 && (
-          <span aria-hidden="true" className="sidebar-notification-badge">
-            {unreadCount > 99 ? "99+" : unreadCount}
-          </span>
-        )}
-      </UrlStateLink>
-    );
-  }
-
-  return (
-    <aside className="sidebar" aria-label="Finance dashboard navigation" ref={sidebarRef}>
-      <div className="mobile-command-bar">
-        <div className="mobile-nav-shell">
-          <Button
-            aria-controls="mobile-navigation-menu"
-            aria-expanded={mobileMenuOpen}
-            aria-haspopup="menu"
-            className="mobile-nav-trigger"
-            data-testid="mobile-nav-trigger"
-            onClick={() => {
-              setMobileMenuOpen((current) => !current);
-              setActionsMenuOpen(false);
-            }}
-            type="button"
-          >
-            <span className="mobile-nav-current">{activeItem.icon}<span>{activeItem.label}</span></span>
-            <ChevronDown className={mobileMenuOpen ? "open" : ""} size={18} />
-          </Button>
-          {mobileMenuOpen && (
-            <div className="mobile-nav-menu" data-testid="mobile-nav-menu" id="mobile-navigation-menu" role="menu">
-              {primaryItems.map((item) => navigationLink(item, false, true))}
-              <div className="mobile-nav-group-label">Accounting</div>
-              {accountingItems.map((item) => navigationLink(item, false, true))}
-              {role === "administrator" && <div className="mobile-nav-group-label">Cash Flow</div>}
-              {cashFlowItems.map((item) => navigationLink(item, false, true))}
-              {operationsItems.some(item => dashboardPageAllowed(role, item.id, username)) && <><div className="mobile-nav-group-label has-badge">
-                <span>Operations</span>
-                <span className="sidebar-beta-badge">Beta</span>
-              </div>
-              {operationsItems.map((item) => navigationLink(item, false, true))}</>}
-              {role === "administrator" && <div className="mobile-nav-group-label">Workspace</div>}
-              {workspaceItems.map((item) => navigationLink(item, false, true))}
-            </div>
-          )}
-        </div>
-        <SidebarActions
-              canSync={role !== "top-up-reviewer"}
-          id="mobile-account-actions"
-          isSyncing={isSyncing}
-          mobile
-          onSync={onSync}
-          onToggleOpen={() => {
-            setActionsMenuOpen((current) => !current);
-            setMobileMenuOpen(false);
-          }}
-          onToggleTheme={onToggleTheme}
-          open={actionsMenuOpen}
-          themeMode={themeMode}
-        />
-      </div>
-      <div className="sidebar-brand">
-        <Banknote size={19} />
-        <strong>Finance</strong>
-      </div>
-      <nav className="sidebar-nav">
-        {primaryItems.map((item) => navigationLink(item))}
-        <div className="sidebar-section-label">Accounting</div>
-        <div className="sidebar-income-group">
-          {accountingItems.map((item) => navigationLink(item, true))}
-        </div>
-        {role === "administrator" && <><div className="sidebar-section-label">Cash Flow</div>
-        <div className="sidebar-income-group">
-          {cashFlowItems.map((item) => navigationLink(item, true))}
-        </div></>}
-        {operationsItems.some(item => dashboardPageAllowed(role, item.id, username)) && <><div className="sidebar-section-label has-badge">
-          <span>Operations</span>
-          <span className="sidebar-beta-badge">Beta</span>
-        </div>
-        <div className="sidebar-income-group">
-          {operationsItems.map((item) => navigationLink(item, true))}
-        </div></>}
-        {role === "administrator" && <><div className="sidebar-section-label">Workspace</div>
-        <div className="sidebar-income-group">
-          {workspaceItems.map((item) => navigationLink(item, true))}
-        </div></>}
-      </nav>
-      <div className="sidebar-footer">
-        {activeTab === "management" && <p>Live operations · report imported separately</p>}
-        <SidebarActions
-              canSync={role !== "top-up-reviewer"}
-          id="desktop-account-actions"
-          isSyncing={isSyncing}
-          onSync={onSync}
-          onToggleOpen={() => setActionsMenuOpen((current) => !current)}
-          onToggleTheme={onToggleTheme}
-          open={actionsMenuOpen}
-          themeMode={themeMode}
-        />
-      </div>
-    </aside>
-  );
-}
-
 function MetricCard({
   icon,
   label,
@@ -3325,13 +3087,9 @@ function MetricCard({
 }) {
   return (
     <article className={`metric-card ${danger ? "danger" : ""} ${good ? "good" : ""}`}>
-      <div className="metric-icon">{icon}</div>
-      <div className="metric-card-content">
-        <InfoPopover label={label}>{detail}</InfoPopover>
-        <strong><AnimatedNumber animationKey={`overview-metric-${label}`} value={value} /></strong>
-        <span>{label}</span>
-        {breakdown && <small className="currency-breakdown">{breakdown}</small>}
-      </div>
+      <div className="metric-card-label">{icon}{label}<InfoPopover label={label}>{detail}</InfoPopover></div>
+      <strong><AnimatedNumber animationKey={`overview-metric-${label}`} value={value} /></strong>
+      {breakdown && <small className="currency-breakdown">{breakdown}</small>}
     </article>
   );
 }
@@ -3355,9 +3113,10 @@ function Overview({
   const hasPayables = dashboard.payables.length > 0;
   const netOperatingAssetsTone = currencyTotalsTone(dashboard.metrics.netOperatingAssets);
   const assetsTone = currencyTotalsTone(dashboard.metrics.totalAssets);
-  const activeAccounts = dashboard.accounts.filter(account => isActiveBalanceSource(account.source) && hasNonZeroAccountBalance(account));
-  const balanceGroups = accountBalanceGroups(dashboard.accounts.filter(account => account.revolutEntity || hasNonZeroAccountBalance(account)), dashboard.fxRates);
-  const missingRevolutEntities = revolutEntities.filter(entity => !dashboard.accounts.some(account => account.revolutEntity === entity));
+  const activeAccounts = dashboard.accounts.filter(account => isActiveBalanceSource(account.source));
+  const balanceCards = companyBalanceCards(accountBalanceGroups(activeAccounts, dashboard.fxRates));
+  const virtualAccounts = slashVirtualBalanceRows(activeAccounts);
+  const pending = pendingBalanceCompanies(activeAccounts, dashboard.integrationStatus.filter(item => item.configured).map(item => item.id));
 
   return (
     <div className="overview-grid">
@@ -3365,40 +3124,44 @@ function Overview({
         <section className="panel">
           <div className="panel-header compact">
             <h2>Account balances</h2>
-            <span className="total-pill" title={nativeCurrencyBreakdown(dashboard.metrics.totalCash)}>{formatUsdCurrencyTotal(dashboard.metrics.totalCash, dashboard.fxRates)}</span>
+            <span className="total-pill" title={nativeCurrencyBreakdown(dashboard.metrics.totalCash)}>{formatUsdCurrencyTotal(dashboard.metrics.totalCash, dashboard.fxRates, "—", pending.length > 0)}</span>
           </div>
-          {(balanceGroups.length > 0 || missingRevolutEntities.length > 0) && (
+          {(balanceCards.length > 0 || pending.length > 0) && (
             <div className="account-group-totals">
-              {missingRevolutEntities.map(entity => <article className="account-group-total" key={entity}><span>{revolutLabel(entity)}</span><strong>Pending</strong></article>)}
-              {balanceGroups.map(group => (
-                <article className="account-group-total" key={group.id}>
-                  <span>{group.name}</span>
-                  <strong>{group.excludedCurrencies.length || (group.accounts[0]?.revolutEntity && group.staleCurrencies.length) ? "Estimate unavailable" : `≈ ${money(group.totalUsd, "USD")}`}</strong>
-                  <InfoPopover label={`${group.name} balances`}>
-                    {group.id === "slash" && <p>Cash held in Slash accounts, included in available liquidity.</p>}
-                    {group.id === "slash-credit" && <p>Card debt, excluded from available liquidity and this panel’s cash total.</p>}
-                    <p>{Object.entries(group.native).map(([currency, amount]) => money(amount, currency)).join(" · ")}</p>
-                    {group.asOf && <p>FX as of {group.asOf.slice(0, 10)}</p>}
-                    {group.staleCurrencies.length > 0 && <p>Stale rates: {group.staleCurrencies.join(", ")}</p>}
-                    {group.excludedCurrencies.length > 0 && <p>Missing rates: {group.excludedCurrencies.join(", ")}</p>}
+              {balanceCards.map(([label, groups]) => (
+                <article className="account-group-total" key={label}>
+                  <span>{label}</span>
+                  {groups.map(group => (
+                    <div className="account-group-balance" key={group.id}>
+                      {(groups.length > 1 || group.kind !== "Cash") && <small>{group.kind}</small>}
+                      <strong>{group.excludedCurrencies.length || (group.accounts[0].revolutEntity && group.staleCurrencies.length) ? "Estimate unavailable" : `≈ ${money(group.totalUsd, "USD")}`}</strong>
+                    </div>
+                  ))}
+                  <InfoPopover label={`${label} balances`}>
+                    {groups.map(group => <div key={group.id}>
+                      <p>{group.kind} · {formatCurrencyTotals(group.native)}</p>
+                      {(group.kind === "Available credit" || group.kind === "Card debt") && <p>Excluded from the cash total.</p>}
+                      {group.asOf && <p>FX as of {group.asOf.slice(0, 10)}</p>}
+                      {group.staleCurrencies.length > 0 && <p>Stale rates: {group.staleCurrencies.join(", ")}</p>}
+                      {group.excludedCurrencies.length > 0 && <p>Missing rates: {group.excludedCurrencies.join(", ")}</p>}
+                    </div>)}
                   </InfoPopover>
                 </article>
               ))}
+              {pending.map(label => <article className="account-group-total" key={label}><span>{label}</span><strong>Pending</strong></article>)}
             </div>
           )}
           <SimpleMoneyTable
             sortPrefix="overviewAccounts"
             nameLabel="Account"
-            rows={activeAccounts.map((item) => ({
-              id: item.id,
-              name: item.name,
-              title: item.name,
-              amount: item.balance,
-              currency: item.currency,
-              source: sourceLabel(item.source)
-            }))}
+            secondaryLabel="Bank / company"
+            rows={activeAccounts.map(accountBalanceRow)}
             emptyLabel="No connected account balances"
           />
+          {virtualAccounts.length > 0 && <details className="account-virtual-details">
+            <summary>Slash virtual accounts ({virtualAccounts.length})</summary>
+            <SimpleMoneyTable sortPrefix="overviewVirtualAccounts" nameLabel="Virtual account" secondaryLabel="Bank / company" rows={virtualAccounts} />
+          </details>}
         </section>
 
         <div className="overview-balance-stack">
@@ -3726,6 +3489,7 @@ function BanksView({
   onOpenAccountGroup,
   revolutEntityView,
   setRevolutEntityView,
+  sourcePeriod,
   revolutPeriod,
   wiseEntityView,
   setWiseEntityView,
@@ -3803,6 +3567,7 @@ function BanksView({
   onOpenAccountGroup: (group: BankCardGroupSummary) => void;
   revolutEntityView: RevolutEntityView;
   setRevolutEntityView: (entity: RevolutEntityView) => void;
+  sourcePeriod?: BankPeriodActivityMetrics;
   revolutPeriod?: BankPeriodActivityMetrics;
   wiseEntityView: WiseEntityView;
   setWiseEntityView: (entity: WiseEntityView) => void;
@@ -3870,6 +3635,11 @@ function BanksView({
   const [slashEntityView, setSlashEntityView] = useUrlState<SlashEntityView>("slashEntity", "all", { allowedValues: slashEntityViews });
   const [, setSlashVirtualAccount] = useSlashVirtualAccountFilter();
   const [bankDetailsOpen, setBankDetailsOpen] = useState(false);
+  const statementAccounts = useAmexStatementAccounts(true);
+  const sourceOptions = useMemo(() => bankSourceOptions([...dashboard.accounts, ...statementAccounts]), [dashboard.accounts, statementAccounts]);
+  const selectedChoices = useMemo(() => new Set(selectedBankChoices(allBankSource)), [allBankSource]);
+  const companySelection = activeBank === "all" && allBankSource.includes(":");
+  const choiceLabels = [...selectedChoices].map(key => sourceOptions.find(option => option.value === key)?.label ?? key);
 
   const accountsBySource = new Map<BankSource, DashboardSnapshot["accounts"]>();
   const statusBySource = new Map<BankSource, DashboardSnapshot["integrationStatus"][number]>();
@@ -3934,12 +3704,12 @@ function BanksView({
     : periodMetricsReady
       ? bankPeriodMetrics.wiseEntities.find((item) => item.wiseEntity === wiseEntityView) ?? null
       : null;
-  const periodMetricPlaceholder = activeBank === "revolut" ? (transactionLoadError ? "Unavailable" : "Calculating…") : bankPeriodMetricsError
+  const periodMetricPlaceholder = activeBank === "revolut" || companySelection ? (transactionLoadError ? "Unavailable" : "Calculating…") : bankPeriodMetricsError
     ? "Unavailable"
     : isLoadingBankPeriodMetrics || !bankPeriodMetrics
       ? "Calculating…"
       : "0";
-  const allTabPeriodActivity = periodMetricsReady
+  const allTabPeriodActivity = companySelection ? sourcePeriod ?? null : periodMetricsReady
     ? (
       bankPeriodMetrics.sources.filter((item) => bankSourceMatches(allBankSource, item.source))
     ).reduce<BankPeriodActivityMetrics>((total, activity) => ({
@@ -4003,7 +3773,9 @@ function BanksView({
     )
     : [];
   const revolutGroups = accountBalanceGroups(dashboard.accounts.filter(account => account.source === "revolut"), dashboard.fxRates);
-  const revolutCashMetrics = revolutEntities.filter(entity => activeBank !== "revolut" || revolutEntityView === "all" || entity === revolutEntityView).map(entity => {
+  const revolutCashMetrics = revolutEntities.filter(entity => companySelection
+    ? matchesBankChoices(selectedChoices, { source: "revolut", revolutEntity: entity })
+    : activeBank !== "revolut" || revolutEntityView === "all" || entity === revolutEntityView).map(entity => {
     const group = revolutGroups.find(group => group.id === `revolut-${entity}`);
     const issue = revolutBalanceIssue(dashboard.accounts, entity, Date.parse(dashboard.asOf));
     return {
@@ -4014,13 +3786,17 @@ function BanksView({
   });
   const mercuryBalanceAvailable = mercuryEntities.filter(entity => mercuryEntityView === "all" || entity.id === mercuryEntityView)
     .every(entity => detailAccounts.some(account => account.mercuryEntity === entity.id));
+  const bankEntityView = activeBank === "wise" ? wiseEntityView : activeBank === "revolut" ? revolutEntityView
+    : activeBank === "slash" ? slashEntityView : activeBank === "mercury" ? mercuryEntityView : "all";
+  const menuSelection = !activeSource ? (activeBank === "all" ? allBankSource : "all")
+    : bankEntityView === "all" ? activeBank : `${activeBank}:${bankEntityView}`;
   const activeBankLabel = activeSource
     ? activeSource.id === "revolut" && revolutEntityView !== "all" ? revolutLabel(revolutEntityView) : activeSource.id === "mercury" && mercuryEntityView !== "all" ? `Mercury · ${mercuryEntityLabel(mercuryEntityView)}` : activeSource.id === "slash" && slashEntityView !== "all" ? `Slash · ${slashEntityLabel(slashEntityView)}` : activeSource.id === "wise" && wiseEntityView !== "all"
       ? `Wise · ${wiseEntityShortLabel(wiseEntityView)}`
       : activeSource.label
     : activeBank === "holdings"
       ? "Cash & wallet holdings"
-      : isManualOnlyBankSource(activeBank) ? manualBankSources.find(source => source.id === activeBank)!.label : allBankSource === "all" ? "All bank activity" : selectedBankSources(allBankSource).map(bankSourceLabel).join(" + ");
+      : isManualOnlyBankSource(activeBank) ? manualBankSources.find(source => source.id === activeBank)!.label : allBankSource === "all" ? "All bank activity" : choiceLabels.length > 2 ? `${choiceLabels.length} sources` : choiceLabels.join(" + ");
 
   useEffect(() => {
     setBankDetailsOpen(false);
@@ -4109,9 +3885,10 @@ function BanksView({
             if (source.id === "revolut") return revolutCashMetrics.map(metric =>
               <SummaryTile key={metric.label} label={metric.label} value={metric.value} detail={metric.detail} />
             );
-            const accounts = accountsBySource.get(source.id) ?? [];
+            const visibleAccount = (account: AccountBalance) => !companySelection || matchesBankChoices(selectedChoices, { ...account, accountId: account.id });
+            const accounts = (accountsBySource.get(source.id) ?? []).filter(visibleAccount);
             const status = statusBySource.get(source.id);
-            const sourceSlashAccounts = source.id === "slash" ? slashAccounts : [];
+            const sourceSlashAccounts = source.id === "slash" ? slashAccounts.filter(visibleAccount) : [];
             const slashCreditAccounts = sourceSlashAccounts.filter((account) => account.slashAccountSubtype === "credit");
             const summaryAccounts = source.id === "slash"
               ? slashCreditAccounts.length > 0
@@ -4119,7 +3896,7 @@ function BanksView({
                 : sourceSlashAccounts.filter((account) => account.slashAccountSubtype === "cash")
               : source.id === "flex" ? accounts.filter(isLiquidAccountBalance) : accounts;
             const accountTotals = sumCurrencyTotals(summaryAccounts, (account) => account.balance);
-            const sourcePeriodActivity = periodSourceById.get(source.id);
+            const sourcePeriodActivity = companySelection ? undefined : periodSourceById.get(source.id);
             const periodTransactionCount = sourcePeriodActivity
               ? sourcePeriodActivity.moneyIn.transactionCount + sourcePeriodActivity.moneyOut.transactionCount
               : null;
@@ -4127,9 +3904,9 @@ function BanksView({
               <SummaryTile
                 key={source.id}
                 label={`${source.label} ${status?.mode ?? "partial"}${source.id === "slash" ? " · available credit" : ""}`}
-                value={summaryAccounts.length > 0 || (source.id === "slash" && status?.mode === "live")
+                value={summaryAccounts.length > 0 || (!companySelection && source.id === "slash" && status?.mode === "live")
                   ? formatUsdCurrencyTotal(accountTotals, dashboard.fxRates)
-                  : periodTransactionCount === null
+                  : companySelection ? "Balance unavailable" : periodTransactionCount === null
                     ? periodMetricPlaceholder
                     : `${periodTransactionCount} transactions`}
                 detail={status?.issue ?? (summaryAccounts.length > 0 ? nativeCurrencyBreakdown(accountTotals) : undefined)}
@@ -4202,23 +3979,27 @@ function BanksView({
     </>
   ) : null;
 
+  const syncStatus = <BankSyncStatus backgroundSync={backgroundSync} integrationStatuses={relevantIntegrationStatuses} />;
+
   return (
     <div className="banks-layout">
       {bankPeriodMetricsError && <div className="income-callout warning" role="alert"><span>{bankPeriodMetricsError}{periodSnapshot ? " Showing the previous calculation." : ""}</span><Button className="secondary-button" disabled={isLoadingBankPeriodMetrics} onClick={onRetryPeriodMetrics}>Retry totals</Button></div>}
       <section className="panel wide-panel bank-overview-bar">
-        <div className={`panel-header bank-overview-header${isManualOnlyBankSource(activeBank) ? " bank-manual-header" : ""}`}>
-          <div className="bank-overview-title">
-            <p className="eyebrow">Banks</p>
-            <h2>{activeBankLabel}</h2>
+        <div className={`panel-header bank-overview-header${isManualOnlyBankSource(activeBank) ? " bank-manual-header" : activeBank === "amex" ? " bank-amex-header" : ""}`}>
+          <div className="bank-heading">
+            <div className="bank-overview-title">
+              <p className="eyebrow">Banks</p>
+              <h2>{activeBankLabel}</h2>
+              {activeBank === "amex" && <LatestAmexStatement />}
+              {activeBank === "amex" && activeSourceStatus?.configured && syncStatus}
+            </div>
+            {isManualOnlyBankSource(activeBank) ? <span className="status-pill">Manual ledger</span> : activeBank !== "amex" && syncStatus}
           </div>
           {headerMetrics && (
             <div className="bank-headline-metrics" aria-label={`${activeBankLabel} key metrics`}>
               {headerMetrics}
             </div>
           )}
-          {isManualOnlyBankSource(activeBank) ? <span className="status-pill">Manual ledger</span> : activeBank === "amex" && !activeSourceStatus?.configured
-            ? <span className="status-pill">Statement imports</span>
-            : <BankSyncStatus backgroundSync={backgroundSync} integrationStatuses={relevantIntegrationStatuses} />}
           <div className="bank-header-controls">
             {activeBank === "amex" && <AmexStatementImport onImported={onStatementImported} />}
             {activeBank === "mercury" && (
@@ -4265,7 +4046,7 @@ function BanksView({
                 ))}
               </NativeSelect>
             )}
-            <BankSourceDropdown activeBank={activeBank} sourceFilter={allBankSource} onChange={setAllBankSource} />
+            <BankSourceDropdown activeBank={activeBank} sourceFilter={menuSelection} options={sourceOptions} onChange={setAllBankSource} />
           </div>
         </div>
       </section>
@@ -4274,6 +4055,8 @@ function BanksView({
       {activeBank === "flex" && <details className="panel"><summary>Manual Flex entries</summary><ManualBankTransactions source="flex" /></details>}
       {activeBank === "all" && (
         <AllBankTransactionsView
+            statementAccounts={statementAccounts}
+            sourceOptions={sourceOptions}
             exportControl={exportControl}
             activityView={activityView}
             bankGroupType={bankGroupType}
@@ -4508,6 +4291,7 @@ function BanksView({
       )}
       {activeBank === "amex" && (
         <AmexView
+          statementAccounts={statementAccounts}
           exportControl={exportControl}
           activityView={activityView}
           bankGroupType={bankGroupType}
@@ -4634,8 +4418,12 @@ function BankSyncStatus({
         : tone === "good"
           ? <Check aria-hidden="true" size={15} />
           : <CircleAlert aria-hidden="true" size={15} />}
-      <span>{label}</span>
+      <span className="bank-status-full">{label}</span>
+      <span className="bank-status-compact">{backgroundIsRunning ? "Syncing" : issues.length ? "Attention" :
+        backgroundFailed ? "Sync failed" : backgroundPending ? "Pending" : allLive ? "Live" :
+        integrationStatuses.length ? "Partial" : "Manual"}</span>
       <InfoPopover label="bank sync status">
+        <strong>{label}</strong>
         {details.map((detail) => <span key={detail}>{detail}</span>)}
       </InfoPopover>
     </div>
@@ -4643,6 +4431,7 @@ function BankSyncStatus({
 }
 
 type BankReconciliationViewProps = {
+  statementAccounts?: StatementAccount[];
   exportControl: ReactNode;
   activityView: BankActivityViewMode;
   setActivityView: (view: BankActivityViewMode) => void;
@@ -4701,6 +4490,7 @@ type BankReconciliationViewProps = {
 };
 
 function BankReconciliationView({
+  statementAccounts = [],
   exportControl,
   activityView,
   setActivityView,
@@ -4783,12 +4573,14 @@ function BankReconciliationView({
     : matchFilter === "all"
       ? "All transactions"
       : "Needs category";
-  const statementAccounts = useAmexStatementAccounts(source === "amex");
-  const accountOptions = [...new Map([
-    ...statementAccounts.map(account => [account.id, account] as const),
-    ...dashboard.accounts.filter(account => account.source === source && (source !== "revolut" || revolutEntityView === "all" || account.revolutEntity === revolutEntityView) && (source !== "mercury" || mercuryEntityView === "all" || account.mercuryEntity === mercuryEntityView) && (source !== "slash" || slashEntityView === "all" || account.slashEntity === slashEntityView)).map(account => [account.id, { id: account.id, name: account.name }] as const),
-    ...rows.filter(row => row.accountId).map(row => [row.accountId!, { id: row.accountId!, name: row.accountName }] as const)
-  ]).values()].sort((left, right) => left.name.localeCompare(right.name));
+  const accountOptions = bankWalletOptions([
+    ...rows.flatMap(row => row.accountId ? [{ ...row, id: row.accountId, name: row.accountName, currency: undefined }] : []),
+    ...statementAccounts,
+    ...dashboard.accounts.filter(account => account.source === source
+      && (source !== "revolut" || revolutEntityView === "all" || account.revolutEntity === revolutEntityView)
+      && (source !== "mercury" || mercuryEntityView === "all" || account.mercuryEntity === mercuryEntityView)
+      && (source !== "slash" || slashEntityView === "all" || account.slashEntity === slashEntityView))
+  ]);
   const slashVirtualAccounts = slashVirtualAccountOptions(dashboard.accounts.filter(account => slashEntityView === "all" || account.slashEntity === slashEntityView));
   const activeFilters: ActiveFilter[] = [
     ...(source === "slash" && slashVirtualAccount !== "all" ? [{
@@ -4894,6 +4686,18 @@ function BankReconciliationView({
                   </NativeSelect>
                 </label>
               </FilterFieldGroup>
+              <ActiveFilterBar
+                filters={activeFilters}
+                onClearAll={() => {
+                  onClearBankGroup();
+                  setBankAccountFilter("all");
+                  if (source === "slash") setSlashVirtualAccount("all");
+                  setBankDirection("all");
+                  setMatchFilter("all");
+                  setBankCategoryFilter("all");
+                  setTeamFilter("all");
+                }}
+              />
             </FilterPopover>
             <BankActivityViewToggle value={activityView} onChange={setActivityView} virtualAccounts={source === "slash"} />
           </div>
@@ -4903,19 +4707,7 @@ function BankReconciliationView({
           </div>
         </div>
       </div>
-      <ActiveFilterBar
-        filters={activeFilters}
-        resultLabel={transactionResultLabel}
-        onClearAll={() => {
-          onClearBankGroup();
-          setBankAccountFilter("all");
-          if (source === "slash") setSlashVirtualAccount("all");
-          setBankDirection("all");
-          setMatchFilter("all");
-          setBankCategoryFilter("all");
-          setTeamFilter("all");
-        }}
-      />
+      <span className="screen-reader-only" role="status">{transactionResultLabel}</span>
       <span className="screen-reader-only" role="status" aria-live="polite">
         {transactionResultLabel}. Direction: {directionLabel}. Transaction status: {categoryStatusLabel}.
       </span>
@@ -5444,11 +5236,8 @@ function AnalyticsView({
   return (
     <div className="categorization-layout">
       <section className="panel wide-panel">
-        <div className="panel-header">
-          <div>
-            <p className="eyebrow">Analytics</p>
-            <h2>Money flow, owners, sources, companies, and review load</h2>
-          </div>
+        <div className="panel-header analytics-header">
+          <h2>Analytics</h2>
           <div className="filters analytics-global-filters">
             <CalendarPeriodPicker
               ariaLabel="Choose analytics period"
@@ -5495,7 +5284,6 @@ function AnalyticsView({
               </InfoPopover>
               {analyticsPeriodError && (
                 <>
-                  <span className="danger-text" role="alert">{analyticsPeriodError}{analytics ? " Showing the previous calculation." : ""}</span>
                   <Button
                     type="button"
                     className="icon-button analytics-period-error"
@@ -5510,6 +5298,7 @@ function AnalyticsView({
             </span>
           </div>
         </div>
+        {analyticsPeriodError && <div className="inline-error" role="alert">{analyticsPeriodError}{analytics ? " Showing the previous calculation." : ""}</div>}
         <div className="wise-summary-grid categorization-summary">
           <SummaryTile
             label="Money in"
@@ -6176,7 +5965,7 @@ function SimpleMoneyTable({
   nameLabel = "Account",
   secondaryLabel = "Source"
 }: {
-  rows: Array<{ id: string; name: string; title: string; amount: number; currency: string; source: string }>;
+  rows: Array<{ id: string; name: string; title: string; amount: number | null; currency: string; source: string; company?: string }>;
   sortPrefix: string;
   dense?: boolean;
   emptyLabel?: string;
@@ -6190,7 +5979,7 @@ function SimpleMoneyTable({
     allowedValues: ["asc", "desc"]
   });
   const sortedRows = [...rows].sort((left, right) => {
-    const value = (row: typeof left) => sortKey === "balance" ? row.amount : row[sortKey];
+    const value = (row: typeof left) => sortKey === "balance" ? row.amount : sortKey === "source" ? [row.source, row.company].filter(Boolean).join(" · ") : row.name;
     return compareTableValues(value(left), value(right), direction) || left.id.localeCompare(right.id);
   });
   function requestSort(next: BankDetailAccountSortKey) {
@@ -6210,8 +5999,8 @@ function SimpleMoneyTable({
         {sortedRows.length > 0 ? sortedRows.map((row) => (
           <tr className="money-row" key={row.id}>
             <td className="money-name" title={row.title}>{row.name}</td>
-            <td><span className={`source-pill ${row.source.toLowerCase()}`}>{row.source}</span></td>
-            <td className={`money-amount ${row.amount < 0 ? "danger-text" : ""}`}>{money(row.amount, row.currency)}</td>
+            <td><span className={`source-pill ${row.source.toLowerCase()}`}>{row.source}</span>{row.company && <small className="money-company">{row.company}</small>}</td>
+            <td className={`money-amount ${row.amount !== null && row.amount < 0 ? "danger-text" : ""}`}>{row.amount === null ? "Unavailable" : money(row.amount, row.currency)}</td>
           </tr>
         )) : <tr><td className="money-empty" colSpan={3}>{emptyLabel}</td></tr>}
       </tbody>
@@ -6854,23 +6643,11 @@ function TransactionTable({
                 <tr key={transaction.id}>
                   <td>{dateLabel(transaction.date)}</td>
                   {source === "all" && (
-                    <td><span className={`bank-source-badge source-${transaction.source}`}>{sourceLabel(transaction.source)}</span></td>
+                    <td><TransactionSourceBadge transaction={transaction} showBank /></td>
                   )}
                   <td className="counterparty-cell">
                     <div className="transaction-counterparty-heading">
-                      {transaction.revolutEntity && (
-                        <span className={`wise-entity-badge entity-${transaction.revolutEntity}`} title={revolutLabel(transaction.revolutEntity)}>
-                          {transaction.revolutEntity.toUpperCase()}
-                        </span>
-                      )}
-                      {showWiseEntity && transaction.wiseEntity && (
-                        <span
-                          className={`wise-entity-badge entity-${transaction.wiseEntity}`}
-                          title={wiseEntityLabel(transaction.wiseEntity)}
-                        >
-                          {wiseEntityShortLabel(transaction.wiseEntity)}
-                        </span>
-                      )}
+                      {source !== "all" && (source !== "wise" || showWiseEntity) && <TransactionSourceBadge transaction={transaction} />}
                       <strong>{counterpartyLabel}</strong>
                     </div>
                     <small className="transaction-detail-line">
@@ -7090,7 +6867,7 @@ function DistributionAmountButton({
   );
 }
 
-function DistributionView({
+function DistributionEstimates({
   dashboard,
   onSaveAdjustment
 }: {
@@ -7098,60 +6875,14 @@ function DistributionView({
   onSaveAdjustment: (payload: SaveProfitDistributionAdjustmentPayload) => Promise<void>;
 }) {
   const distribution = dashboard.profitDistribution;
-  const monthOptions = useMemo(
-    () => [...new Set(distribution.months.map((month) => month.month))].sort((left, right) => right.localeCompare(left)),
-    [distribution.months]
-  );
-  const currencyOptions = useMemo(() => distribution.currencies.map((currency) => currency.currency), [distribution.currencies]);
-  const [selectedMonth, setSelectedMonth] = useUrlState(
-    "distributionMonth",
-    monthOptions[0] ?? new Date().toISOString().slice(0, 7)
-  );
-  const [selectedCurrency, setSelectedCurrency] = useUrlState(
-    "distributionCurrency",
-    currencyOptions.includes("EUR") ? "EUR" : currencyOptions[0] ?? "EUR"
-  );
+  const months = [...new Set(distribution.months.map(row => row.month))].sort();
+  const lastMonth = months.at(-1) ?? new Date().toISOString().slice(0, 7);
+  const [month, setMonth] = useUrlState("distributionMonth", lastMonth, { isValid: value => /^\d{4}-(0[1-9]|1[0-2])$/.test(value) });
+  const ledgers = distribution.months.filter(row => row.month === month);
+  const currencies = ledgers.map(row => row.currency);
+  const [currency, setCurrency] = useUrlState("distributionCurrency", currencies.includes("EUR") ? "EUR" : currencies[0] ?? "", { allowedValues: currencies });
+  const selectedLedger = ledgers.find(row => row.currency === currency);
   const [editingAdjustment, setEditingAdjustment] = useState<DistributionAdjustmentTarget | null>(null);
-  const monthOptionsKey = monthOptions.join("|");
-  const currencyOptionsKey = currencyOptions.join("|");
-  const selectedMonthCurrencies = useMemo(
-    () => distribution.months.filter((month) => month.month === selectedMonth).map((month) => month.currency),
-    [distribution.months, selectedMonth]
-  );
-  const selectedMonthCurrenciesKey = selectedMonthCurrencies.join("|");
-
-  useEffect(() => {
-    if (monthOptions.length > 0 && !monthOptions.includes(selectedMonth)) {
-      setSelectedMonth(monthOptions[0]);
-    }
-  }, [monthOptions, monthOptionsKey, selectedMonth]);
-
-  useEffect(() => {
-    if (currencyOptions.length === 0) return;
-    const allowedCurrencies = selectedMonthCurrencies.length > 0 ? selectedMonthCurrencies : currencyOptions;
-    if (!allowedCurrencies.includes(selectedCurrency)) {
-      setSelectedCurrency(allowedCurrencies.includes("EUR") ? "EUR" : allowedCurrencies[0]);
-    }
-  }, [currencyOptions, currencyOptionsKey, selectedCurrency, selectedMonthCurrencies, selectedMonthCurrenciesKey]);
-
-  const selectedLedger =
-    distribution.months.find((month) => month.month === selectedMonth && month.currency === selectedCurrency) ??
-    distribution.months[0];
-  const currencySummary = distribution.currencies.find((currency) => currency.currency === selectedCurrency);
-  const payableTotal = currencySummary ? { [currencySummary.currency]: currencySummary.totalPayable } : {};
-  const paidTotal = currencySummary ? { [currencySummary.currency]: currencySummary.totalPaid } : {};
-  const remainingTotal = currencySummary ? { [currencySummary.currency]: currencySummary.remaining } : {};
-  const balanceRows = distribution.partners.filter((partner) => partner.currency === selectedCurrency);
-  const partnerOrder = new Map(profitDistributionPartners.map((partner, index) => [partner.id, index]));
-  const selectedPartners = selectedLedger
-    ? [...selectedLedger.partners].sort(
-        (left, right) => (partnerOrder.get(left.partnerId) ?? 0) - (partnerOrder.get(right.partnerId) ?? 0)
-      )
-    : [];
-  const sortedBalanceRows = [...balanceRows].sort(
-    (left, right) => (partnerOrder.get(left.partnerId) ?? 0) - (partnerOrder.get(right.partnerId) ?? 0)
-  );
-
   function openAdjustment(row: ProfitDistributionPartnerLedger, bucket: ProfitDistributionBucket) {
     if (!selectedLedger) return;
     setEditingAdjustment({
@@ -7181,211 +6912,49 @@ function DistributionView({
     return true;
   }
 
+  function amountButton(row: ProfitDistributionPartnerLedger, bucket: ProfitDistributionBucket) {
+    return <DistributionAmountButton value={distributionBucketAmount(row, bucket)} currency={row.currency}
+      disabled={!bucketCanAdjust(row, bucket)}
+      adjusted={Boolean(distributionAdjustmentFor(distribution.adjustments, month, currency, row.partnerId, bucket))}
+      title={`Adjust ${profitDistributionBucketLabels[bucket]} for ${row.partnerName}`}
+      onClick={() => openAdjustment(row, bucket)} />;
+  }
+
+  const rows = (selectedLedger?.partners ?? []).map(row => ({ ...row, id: row.partnerId,
+    status: [row.hasAdjustment && "Adjusted", row.hasDeferred && "Deferred"].filter(Boolean).join(" · ") || "Calculated" }));
+  const [endYear, endMonth] = lastMonth.split("-").map(Number);
   return (
-    <div className="distribution-layout">
-      <section className="panel wide-panel">
-        <div className="panel-header">
-          <div>
-            <p className="eyebrow">Distribution</p>
-            <h2>Partner payables, paid amounts, and remaining balances</h2>
-          </div>
-          <span className="total-pill" title={nativeCurrencyBreakdown(remainingTotal)}>{formatUsdCurrencyTotal(remainingTotal, dashboard.fxRates)} remaining</span>
+    <div className="owner-panel distribution-estimates">
+      <header className="owner-heading"><h2>Monthly allocation estimate</h2>
+        <div className="distribution-estimate-controls">
+          <CalendarDatePicker ariaLabel="Estimate month" disabled={!months.length} value={month + "-01"}
+            min={months[0] && months[0] + "-01"} max={new Date(Date.UTC(endYear, endMonth, 0)).toISOString().slice(0, 10)}
+            onChange={date => setMonth(date.slice(0, 7))} />
+          {currencies.length > 0 && <NativeSelect aria-label="Currency ledger" value={currency} onValueChange={setCurrency}>
+            {currencies.map(code => <NativeSelectOption key={code} value={code}>{code}</NativeSelectOption>)}
+          </NativeSelect>}
         </div>
-        <div className="revenue-controls distribution-controls">
-          <label>
-            Month
-            <NativeSelect value={selectedMonth} onValueChange={setSelectedMonth}>
-              {monthOptions.map((month) => (
-                <NativeSelectOption key={month} value={month}>
-                  {monthLabel(month)}
-                </NativeSelectOption>
-              ))}
-            </NativeSelect>
-          </label>
-          <label>
-            Currency ledger
-            <NativeSelect value={selectedCurrency} onValueChange={setSelectedCurrency}>
-              {(selectedMonthCurrencies.length > 0 ? selectedMonthCurrencies : currencyOptions).map((currency) => (
-                <NativeSelectOption key={currency} value={currency}>
-                  {currency}
-                </NativeSelectOption>
-              ))}
-            </NativeSelect>
-          </label>
-        </div>
-        <div className="wise-summary-grid distribution-summary">
-          <SummaryTile label="Payable · USD estimate" value={formatUsdCurrencyTotal(payableTotal, dashboard.fxRates)} detail={nativeCurrencyBreakdown(payableTotal)} />
-          <SummaryTile label="Paid · USD estimate" value={formatUsdCurrencyTotal(paidTotal, dashboard.fxRates)} detail={nativeCurrencyBreakdown(paidTotal)} />
-          <SummaryTile label="Remaining · USD estimate" value={formatUsdCurrencyTotal(remainingTotal, dashboard.fxRates)} detail={nativeCurrencyBreakdown(remainingTotal)} />
-          <SummaryTile label="Adjustments" value={String(distribution.adjustments.length)} />
-        </div>
-      </section>
-
-      <section className="panel">
-        <div className="panel-header compact">
-          <h2>Calculation bridge</h2>
-          <span className="total-pill">{selectedLedger ? monthLabel(selectedLedger.month) : "—"}</span>
-        </div>
+      </header>
+      {selectedLedger && <details className="partner-payments"><summary>Calculation breakdown</summary>
         <div className="bridge">
-          <BridgeRow label="Revenue" value={selectedLedger?.revenue} currency={selectedCurrency} good />
-          <BridgeRow label="General costs" value={selectedLedger ? -selectedLedger.generalCosts : null} currency={selectedCurrency} danger />
-          <BridgeRow label="Net profit after general costs" value={selectedLedger?.netProfitAfterGeneralCosts} currency={selectedCurrency} />
-          <BridgeRow label="Ishan 25% share" value={selectedLedger ? -selectedLedger.ishanProfitShare : null} currency={selectedCurrency} danger />
-          <BridgeRow label="Fixed salaries" value={selectedLedger ? -selectedLedger.salaryDeductions : null} currency={selectedCurrency} danger />
-          <BridgeRow label="Profit available for distribution" value={selectedLedger?.profitAvailableForDistribution} currency={selectedCurrency} good />
+          <BridgeRow label="Revenue" value={selectedLedger.revenue} currency={currency} good />
+          <BridgeRow label="General costs" value={-selectedLedger.generalCosts} currency={currency} danger />
+          <BridgeRow label="Net profit after general costs" value={selectedLedger.netProfitAfterGeneralCosts} currency={currency} />
+          <BridgeRow label="Ishan 25% share" value={-selectedLedger.ishanProfitShare} currency={currency} danger />
+          <BridgeRow label="Fixed salaries" value={-selectedLedger.salaryDeductions} currency={currency} danger />
+          <BridgeRow label="Profit available for distribution" value={selectedLedger.profitAvailableForDistribution} currency={currency} />
+          <BridgeRow label="Distribution pool" value={selectedLedger.distributionPool} currency={currency} />
         </div>
-      </section>
-
-      <section className="panel">
-        <div className="panel-header compact">
-          <h2>Currency balance</h2>
-          <span className="total-pill">{selectedCurrency}</span>
-        </div>
-        <div className="bridge">
-          <BridgeRow label="Total payable" value={currencySummary?.totalPayable} currency={selectedCurrency} />
-          <BridgeRow label="Total paid" value={currencySummary?.totalPaid} currency={selectedCurrency} good />
-          <BridgeRow label="Remaining" value={currencySummary?.remaining} currency={selectedCurrency} />
-          <BridgeRow label="Distribution pool" value={selectedLedger?.distributionPool} currency={selectedCurrency} />
-        </div>
-      </section>
-
-      <section className="panel wide-panel">
-        <div className="panel-header compact">
-          <h2>Accumulated partner balances</h2>
-          <span className="total-pill">{sortedBalanceRows.length} rows</span>
-        </div>
-        <div className="table-wrap">
-          <table className="data-table distribution-table">
-            <thead>
-              <tr>
-                <th>Partner</th>
-                <th>Profit share</th>
-                <th>Salary</th>
-                <th>Distribution</th>
-                <th>Payable</th>
-                <th>Paid</th>
-                <th>Remaining</th>
-              </tr>
-            </thead>
-            <tbody>
-              {sortedBalanceRows.length > 0 ? (
-                sortedBalanceRows.map((row) => (
-                  <tr key={`${row.partnerId}-${row.currency}`}>
-                    <td>
-                      <strong>{row.partnerName}</strong>
-                      <small>{row.entityName ?? row.currency}</small>
-                    </td>
-                    <td className="amount">{money(row.profitSharePayable, row.currency)}</td>
-                    <td className="amount">{money(row.salaryPayable, row.currency)}</td>
-                    <td className="amount">{money(row.distributionPayable, row.currency)}</td>
-                    <td className="amount">{money(row.totalPayable, row.currency)}</td>
-                    <td className="amount good-text">{money(row.totalPaid, row.currency)}</td>
-                    <td className={`amount ${row.remaining <= 0 ? "good-text" : ""}`}>{money(row.remaining, row.currency)}</td>
-                  </tr>
-                ))
-              ) : (
-                <tr>
-                  <td colSpan={7}>No distribution balances yet</td>
-                </tr>
-              )}
-            </tbody>
-          </table>
-        </div>
-      </section>
-
-      <section className="panel wide-panel">
-        <div className="panel-header compact">
-          <h2>Selected month payables</h2>
-          <span className="total-pill">{selectedLedger ? `${selectedLedger.month} ${selectedLedger.currency}` : "—"}</span>
-        </div>
-        <div className="table-wrap">
-          <table className="data-table distribution-table">
-            <thead>
-              <tr>
-                <th>Partner</th>
-                <th>Profit share</th>
-                <th>Salary</th>
-                <th>Distribution</th>
-                <th>Paid</th>
-                <th>Remaining</th>
-                <th>Status</th>
-              </tr>
-            </thead>
-            <tbody>
-              {selectedPartners.length > 0 ? (
-                selectedPartners.map((row) => {
-                  const profitShareAdjustment = selectedLedger
-                    ? distributionAdjustmentFor(distribution.adjustments, selectedLedger.month, selectedLedger.currency, row.partnerId, "profit-share")
-                    : undefined;
-                  const salaryAdjustment = selectedLedger
-                    ? distributionAdjustmentFor(distribution.adjustments, selectedLedger.month, selectedLedger.currency, row.partnerId, "salary")
-                    : undefined;
-                  const distributionAdjustment = selectedLedger
-                    ? distributionAdjustmentFor(distribution.adjustments, selectedLedger.month, selectedLedger.currency, row.partnerId, "distribution")
-                    : undefined;
-                  return (
-                    <tr key={`${selectedLedger?.id}-${row.partnerId}`}>
-                      <td>
-                        <strong>{row.partnerName}</strong>
-                        <small>{row.entityName ?? row.currency}</small>
-                      </td>
-                      <td className="amount">
-                        <DistributionAmountButton
-                          value={row.profitSharePayable}
-                          currency={row.currency}
-                          disabled={!bucketCanAdjust(row, "profit-share")}
-                          adjusted={Boolean(profitShareAdjustment)}
-                          title={`Adjust ${profitDistributionBucketLabels["profit-share"]} for ${row.partnerName}`}
-                          onClick={() => openAdjustment(row, "profit-share")}
-                        />
-                      </td>
-                      <td className="amount">
-                        <DistributionAmountButton
-                          value={row.salaryPayable}
-                          currency={row.currency}
-                          disabled={!bucketCanAdjust(row, "salary")}
-                          adjusted={Boolean(salaryAdjustment)}
-                          title={`Adjust ${profitDistributionBucketLabels.salary} for ${row.partnerName}`}
-                          onClick={() => openAdjustment(row, "salary")}
-                        />
-                      </td>
-                      <td className="amount">
-                        <DistributionAmountButton
-                          value={row.distributionPayable}
-                          currency={row.currency}
-                          disabled={!bucketCanAdjust(row, "distribution")}
-                          adjusted={Boolean(distributionAdjustment)}
-                          title={`Adjust ${profitDistributionBucketLabels.distribution} for ${row.partnerName}`}
-                          onClick={() => openAdjustment(row, "distribution")}
-                        />
-                      </td>
-                      <td className="amount">
-                        <strong className="good-text">{money(row.totalPaid, row.currency)}</strong>
-                        <small>
-                          Salary {money(row.salaryPaid, row.currency)} · Dist. {money(row.profitSharePaid + row.distributionPaid, row.currency)}
-                        </small>
-                      </td>
-                      <td className={`amount ${row.remaining <= 0 ? "good-text" : ""}`}>{money(row.remaining, row.currency)}</td>
-                      <td>
-                        <div className="status-chip-list">
-                          {row.hasAdjustment && <span className="status-pill warning">Adjusted</span>}
-                          {row.hasDeferred && <span className="status-pill">Deferred</span>}
-                          {!row.hasAdjustment && !row.hasDeferred && <span className="status-pill good">Calculated</span>}
-                        </div>
-                      </td>
-                    </tr>
-                  );
-                })
-              ) : (
-                <tr>
-                  <td colSpan={7}>No selected month ledger</td>
-                </tr>
-              )}
-            </tbody>
-          </table>
-        </div>
-      </section>
-
+      </details>}
+      <ReviewTable name="distributionEstimate" rows={rows} caption="Estimated monthly allocations" empty="No allocation estimate for this month."
+        columns={[{ key: "partnerName", label: "Partner" },
+          { key: "profitSharePayable", label: "Profit share", show: r => amountButton(r, "profit-share") },
+          { key: "salaryPayable", label: "Salary", show: r => amountButton(r, "salary") },
+          { key: "distributionPayable", label: "Distribution", show: r => amountButton(r, "distribution") },
+          { key: "status", label: "Status" }]}
+        mobileRow={r => <div><strong>{r.partnerName}</strong> · {r.status}
+          <dl className="partner-equation">{(["profit-share", "salary", "distribution"] as const).map(bucket =>
+            <div key={bucket}><dt>{profitDistributionBucketLabels[bucket]}</dt><dd>{amountButton(r, bucket)}</dd></div>)}</dl></div>} />
       {editingAdjustment && (
         <DistributionAdjustmentModal
           target={editingAdjustment}
@@ -7712,38 +7281,20 @@ function ProvidersView({
 
   return (
     <section className="panel">
-      <div className="panel-header">
-        <div>
-          <p className="eyebrow">Business directory</p>
-          <h2>Clients, suppliers, tags, and known bank names</h2>
-        </div>
-        <Button className="secondary-button" onClick={onAdd}>
-          <Plus size={16} />
-          Add company
-        </Button>
-      </div>
-      <div className="directory-toolbar">
-        <div className="segmented-control" aria-label="Directory filter">
-          {[
-            { id: "all", label: "All" },
-            { id: "client", label: `Clients ${clientCount}` },
-            { id: "supplier", label: `Suppliers ${supplierCount}` }
-          ].map((item) => (
-            <Button
-              key={item.id}
-              className={scope === item.id ? "active" : ""}
-              onClick={() => setScope(item.id as "all" | ProviderType)}
-            >
-              {item.label}
-            </Button>
-          ))}
-        </div>
+      <header className="panel-header directory-header">
+        <div className="row-actions"><h2>Companies</h2><span className="total-pill">{visibleProviders.length}</span></div>
+        <Button className="secondary-button" onClick={onAdd}><Plus size={16} /> Add company</Button>
+        <NativeSelect aria-label="Directory filter" value={scope} onValueChange={value => setScope(value as "all" | ProviderType)}>
+          <NativeSelectOption value="all">All companies</NativeSelectOption>
+          <NativeSelectOption value="client">Clients ({clientCount})</NativeSelectOption>
+          <NativeSelectOption value="supplier">Suppliers ({supplierCount})</NativeSelectOption>
+        </NativeSelect>
         <div className="search-box directory-search" role="search">
           <Search size={16} aria-hidden="true" />
           <input
             aria-label="Search companies"
             onChange={(event) => setQuery(event.target.value)}
-            placeholder="Search companies"
+            placeholder="Search"
             type="search"
             value={query}
           />
@@ -7753,7 +7304,7 @@ function ProvidersView({
             </Button>
           )}
         </div>
-      </div>
+      </header>
       <div className="provider-grid">
         {visibleProviders.map((provider) => (
           <article className="provider-card" key={provider.id}>
@@ -7782,9 +7333,9 @@ function ProvidersView({
                 )}
               </div>
             </div>
-            <div className="tag-list">
-              {provider.tags.length > 0 ? provider.tags.map((tag) => <span key={tag}>{tag}</span>) : <span>No tags</span>}
-            </div>
+            {provider.tags.length > 0 && <div className="tag-list">
+              {provider.tags.map(tag => <span key={tag}>{tag}</span>)}
+            </div>}
             <div className="provider-detail-list">
               {provider.source === "merit" && <span className="provider-sync-label">Synced from Merit</span>}
               {provider.email && <span>{provider.email}</span>}
@@ -7804,14 +7355,10 @@ function ProvidersView({
               {provider.meritDetails?.bankAccount && <span>Bank: {provider.meritDetails.bankAccount}</span>}
             </div>
             <div className="alias-list">
-              {provider.aliases.filter((alias) => alias.trim().toLowerCase() !== provider.name.trim().toLowerCase()).length > 0 ? (
-                provider.aliases
+              {provider.aliases
                   .filter((alias) => alias.trim().toLowerCase() !== provider.name.trim().toLowerCase())
                   .slice(0, 6)
-                  .map((alias) => <span key={alias}>{alias}</span>)
-              ) : (
-                <span className="muted-chip">No known bank aliases</span>
-              )}
+                  .map((alias) => <span key={alias}>{alias}</span>)}
             </div>
             {provider.type === "client" && (
               <div className="company-revenue-rules">
@@ -7845,8 +7392,9 @@ function ProvidersView({
           </article>
         ))}
         {visibleProviders.length === 0 && (
-          <div className="empty-state">
+          <div className="empty-state" role="status">
             {normalizedQuery ? `No companies match “${query.trim()}”` : "No companies in this filter"}
+            {(normalizedQuery || scope !== "all") && <Button variant="outline" onClick={() => { setQuery(""); setScope("all"); }}>Clear filters</Button>}
           </div>
         )}
       </div>
@@ -7917,6 +7465,9 @@ function DeleteCompanyDialog({
   );
 }
 
+const settingsSections = ["connections", "categories", "owners", "ai"] as const;
+const settingsLabels = { connections: "Connections", categories: "Categories", owners: "Owners", ai: "AI" };
+
 function SettingsView({
   dashboard,
   onCreateTeam,
@@ -7939,6 +7490,7 @@ function SettingsView({
   onSaveAiSettings: (payload: SaveAiSettingsPayload) => Promise<void>;
   onRunAiPrompt: (payload: AiPromptPayload) => Promise<AiPromptResult>;
 }) {
+  const [section] = useUrlState("settingsSection", "connections", { allowedValues: settingsSections });
   const missing = dashboard.integrationStatus.flatMap((item) => item.needs.map((need) => ({ source: item.label, need })));
   const meritIntegration = dashboard.integrationStatus.find((integration) => integration.id === "merit");
   const [selectedModel, setSelectedModel] = useState(dashboard.aiSettings.model);
@@ -8044,7 +7596,14 @@ function SettingsView({
 
   return (
     <div className="settings-stack">
-      <section className="panel">
+      <header className="settings-heading">
+        <h1>Settings</h1>
+        <nav className="settings-links" aria-label="Settings sections">
+          {settingsSections.map(id => <UrlStateLink key={id} stateKey="settingsSection" value={id} defaultValue="connections"
+            aria-current={section === id ? "page" : undefined}>{settingsLabels[id]}</UrlStateLink>)}
+        </nav>
+      </header>
+      {section === "connections" && <section className="panel">
         <div className="panel-header">
           <div>
             <p className="eyebrow">API readiness</p>
@@ -8064,16 +7623,10 @@ function SettingsView({
               </div>
               <p className={integration.issue ? "integration-issue" : undefined}>{integration.message}</p>
               {integration.id === "wise" && integration.issue && <Button className="secondary-button" onClick={onOpenWise}>Open Wise</Button>}
-              {integration.needs.length > 0 && <span className="field-help">Administrator: configure these server settings to enable this connection.</span>}
-              <div className="need-list">
-                {integration.needs.length > 0 ? (
-                  integration.needs.map((need) => <code key={need}>{need}</code>)
-                ) : integration.issue ? (
-                  <code className="warning-code">connection needs attention</code>
-                ) : (
-                  <code>configured</code>
-                )}
-              </div>
+              {integration.needs.length > 0 && <details className="connection-fields">
+                <summary>{integration.needs.length} missing server {integration.needs.length === 1 ? "setting" : "settings"}</summary>
+                <div className="need-list">{integration.needs.map(need => <code key={need}>{need}</code>)}</div>
+              </details>}
             </article>
           ))}
         </div>
@@ -8089,72 +7642,11 @@ function SettingsView({
             Marking paid here never marks paid in Merit.
           </span>
         </div>
-      </section>
-      <section className="panel category-management-panel">
-        <div className="panel-header">
-          <div>
-            <p className="eyebrow">Accounting setup</p>
-            <h2>Categories</h2>
-          </div>
-          <div className="row-actions">
-            <span className="total-pill">{dashboard.transactionCategories.length} categories</span>
-            <Button className="primary-button" type="button" onClick={() => setCategoryEditor("new")}>
-              <Plus size={16} />
-              Add category
-            </Button>
-          </div>
-        </div>
-        <p className="section-intro">
-          Categories are available anywhere transactions or revenue rules are classified. Built-in names and types stay locked because reporting logic depends on them.
-        </p>
-        <div className="category-management-list" role="list">
-          {dashboard.transactionCategories.map((category) => {
-            const usageCount = categoryUsage.get(category.name) ?? 0;
-            const deleteDisabled = category.system || usageCount > 0;
-            const deleteTitle = category.system
-              ? "Built-in categories cannot be deleted"
-              : usageCount > 0
-                ? `Reassign ${usageCount} ${usageCount === 1 ? "reference" : "references"} before deleting`
-                : `Delete ${category.name}`;
-            return (
-              <article className="category-management-row" key={category.id} role="listitem">
-                <span className="category-color-swatch" style={{ backgroundColor: category.color }} aria-hidden="true" />
-                <div className="category-management-name">
-                  <strong>{category.name}</strong>
-                  <span>{category.system ? "Built-in" : "Custom"}</span>
-                </div>
-                <span className={`category-direction-pill ${category.direction}`}>
-                  {category.direction === "in" ? "Money in" : category.direction === "out" ? "Money out" : "Money in & out"}
-                </span>
-                <span className="category-usage">{usageCount} {usageCount === 1 ? "reference" : "references"}</span>
-                <div className="row-actions">
-                  <Button
-                    className="icon-button"
-                    type="button"
-                    aria-label={`Edit ${category.name}`}
-                    title={`Edit ${category.name}`}
-                    onClick={() => setCategoryEditor(category)}
-                  >
-                    <Pencil size={15} />
-                  </Button>
-                  <Button
-                    className="icon-button destructive-icon-button"
-                    type="button"
-                    aria-label={`Delete ${category.name}`}
-                    title={deleteTitle}
-                    disabled={deleteDisabled}
-                    onClick={() => setCategoryDeleteTarget(category)}
-                  >
-                    <Trash2 size={15} />
-                  </Button>
-                </div>
-              </article>
-            );
-          })}
-        </div>
-      </section>
+      </section>}
+      {section === "categories" && <Categories categories={dashboard.transactionCategories} usage={categoryUsage}
+        onEdit={setCategoryEditor} onDelete={setCategoryDeleteTarget} />}
 
-      <section className="panel">
+      {section === "owners" && <section className="panel">
         <div className="panel-header">
           <div>
             <p className="eyebrow">Operating setup</p>
@@ -8182,9 +7674,9 @@ function SettingsView({
             <span key={team.id}>{team.name}</span>
           ))}
         </div>
-      </section>
+      </section>}
 
-      <section className="panel">
+      {section === "ai" && <section className="panel">
         <div className="panel-header">
           <div>
             <p className="eyebrow">AI settings</p>
@@ -8248,7 +7740,7 @@ function SettingsView({
             </div>
           )}
         </form>
-      </section>
+      </section>}
 
       {categoryEditor && (
         <TransactionCategoryDialog
@@ -9181,4 +8673,13 @@ function RevenuePartnerModal({
   );
 }
 
-export default App;
+export default function DashboardWorkspace() {
+  if (!activePreview) return <App />;
+  return <>
+    <header className="flex items-center justify-between gap-2 border-b border-border bg-muted px-4 py-2 text-sm">
+      <strong>Read-only preview · {activePreview}</strong>
+      <a className="secondary-button" href="/?page=preview">Exit preview</a>
+    </header>
+    <App />
+  </>;
+}

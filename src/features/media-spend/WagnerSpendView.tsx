@@ -136,17 +136,17 @@ export function WagnerSpendView({ apiBase, teamPicker }: { apiBase: string; team
             <span>Today is still pending. Subteams are the groups within Wagner. Summary totals come directly from the API; rounded rows may differ by a few cents.</span>
             <span>RedTrack campaigns use the CRM's campaign attribution. Unassigned includes spend that could not be matched to a RedTrack campaign.</span>
           </InfoPopover>
-          {teamPicker}
         </div>
       </div>
       <div className="media-spend-header-actions">
+          {teamPicker}
         <CalendarPeriodPicker ariaLabel="Choose media spend period" dateRange={dateRange}
           onApply={range => { try { validateWagnerDateRange(range.fromDate, range.toDate); setError(null); setDateRange(range); } catch (error) { setError((error as Error).message); } }}
           onSelectPreset={value => setDateRange(preset(value))} presetAriaLabel="Media spend period preset"
           presetOptions={[{ value: "yesterday", label: "Yesterday" }, { value: "last7", label: "Last 7 days" }, { value: "last30", label: "Last 30 days" }, { value: "monthToDate", label: "Month to date" }]}
           triggerLabel={calendarDateRangeLabel(dateRange)} />
-        <Button className="secondary-button" disabled={isLoading} onClick={() => setRefresh(value => value + 1)} type="button">
-          <RefreshCw className={isLoading ? "spin" : undefined} size={15} /> Refresh
+        <Button className="secondary-button" title="Refresh" aria-label="Refresh" disabled={isLoading} onClick={() => setRefresh(value => value + 1)} type="button">
+          <RefreshCw className={isLoading ? "spin" : undefined} size={15} /><span className="compact-action-label">Refresh</span>
         </Button>
       </div>
     </header>
@@ -176,11 +176,12 @@ export function WagnerSpendView({ apiBase, teamPicker }: { apiBase: string; team
                 </NativeSelect>
               </label>)}
             </FilterFieldGroup>
+            <ActiveFilterBar filters={filters} onClearAll={() => wagnerFilters.forEach(filter => filterStates[filter][1](""))} />
           </FilterPopover>
           <Button className="icon-button" aria-label="Export Wagner spend CSV" title="Export Wagner spend CSV" disabled={!data || rows.length === 0} onClick={exportCsv} type="button"><Download size={15} /></Button>
         </div>
       </div>
-      <ActiveFilterBar filters={filters} onClearAll={() => wagnerFilters.forEach(filter => filterStates[filter][1](""))} resultLabel={`${rows.length} Wagner spend rows`} />
+      <span className="screen-reader-only" role="status">{rows.length} Wagner spend rows</span>
       {isLoading ? <div className="media-spend-loading" role="status"><Loader2 className="spin" size={22} /><span>Loading Wagner spend</span></div>
         : error && !data ? <div className="empty-state"><CircleAlert size={22} /><strong>Wagner spend is unavailable</strong><Button className="secondary-button" onClick={() => setRefresh(value => value + 1)}>Retry</Button></div>
         : rows.length === 0 ? <div className="empty-state"><Database size={22} /><strong>No Wagner spend for this period and filters</strong></div>

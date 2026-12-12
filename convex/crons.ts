@@ -10,4 +10,6 @@ crons.interval("Process approved statement automation",{minutes:1},internal.stat
 crons.interval("Deliver weekly statement reminders", { minutes: 1 }, internal.statementWorkspace.deliverWeeklyReminders, {});
 crons.interval("Import saved Revolut activity into Statements", {minutes:5}, internal.statementRevolut.pump, {});
 crons.interval("Synchronize MZS Bouw accounting", {minutes:15}, internal.rompslompSync.pump, {});
+crons.daily("Refresh Ali partner balances", { hourUTC: 7, minuteUTC: 15 }, internal.partnerBalanceSync.sync, {});
+crons.daily("Expire dashboard activity", { hourUTC: 0, minuteUTC: 15 }, internal.dashboardActivity.prune, {});
 export default crons;

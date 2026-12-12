@@ -1,0 +1,39 @@
+import { ArrowRight, BookOpen, ChartNoAxesColumn, Landmark } from "lucide-react";
+import { InfoPopover } from "@/components/ui/finance-visuals";
+import { previewTargets } from "../../../shared/dashboardAccess";
+
+const previewDetails = {
+  Meet: { scope: "Banks, Documents, Analytics, and Management", Icon: Landmark },
+  Hetarth: { scope: "Media spend and Provider funds", Icon: ChartNoAxesColumn }
+};
+
+const previews = [
+  { name: "Amin", scope: "Partner balances and monthly reviews", Icon: BookOpen,
+    href: "/?page=amin-preview" },
+  ...previewTargets.map(name => ({
+    name, ...previewDetails[name], href: "/preview/" + name.toLowerCase()
+  }))
+];
+
+export function PreviewPage() {
+  return (
+    <section aria-labelledby="preview-title" className="grid gap-4">
+      <header className="flex items-center gap-2">
+        <h1 id="preview-title" className="text-2xl font-semibold tracking-tight">Preview</h1>
+        <InfoPopover label="preview access">
+          <span>All three previews are read-only and use your current session. Select Exit preview to return here.</span>
+        </InfoPopover>
+      </header>
+      <nav aria-label="Dashboard previews" className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
+        {previews.map(({ name, scope, href, Icon }) => (
+          <a key={name} href={href}
+            className="flex min-w-0 flex-col gap-2 rounded-xl border border-border bg-card p-4 text-card-foreground no-underline transition-colors hover:bg-muted focus-visible:outline-2 focus-visible:outline-ring">
+            <span className="flex items-center gap-2 font-semibold"><Icon aria-hidden="true" size={18} />{name}</span>
+            <span className="grow text-sm text-muted-foreground">{scope}</span>
+            <span className="mt-1 flex items-center justify-between gap-2 text-sm font-medium">Open read-only preview<ArrowRight size={16} aria-hidden="true" /></span>
+          </a>
+        ))}
+      </nav>
+    </section>
+  );
+}

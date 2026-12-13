@@ -29,12 +29,13 @@ export async function finishFinanceLogin(request: Request, pending: string | nul
     const form = new URLSearchParams(new TextDecoder().decode(await boundedBytes(request.body, 512)));
     const code = form.get("code");
     if (!code || !/^[a-f0-9]{64}$/.test(code)) return null;
+    // Workers requires manual redirects. Reject every redirect before it can forward the code.
     const response = await exchange(finance + "/auth/statements-test/redeem", {
-      method: "POST", redirect: "error", credentials: "omit", signal: AbortSignal.timeout(8000),
+      method: "POST", redirect: "manual", credentials: "omit", signal: AbortSignal.timeout(8000),
       headers: { "Content-Type": "application/x-www-form-urlencoded" },
       body: new URLSearchParams({ verifier, code }).toString(),
     });
-    if (!response.ok) return null;
+    if (response.status !== 200) return null;
     const result = await response.json() as { username?: unknown };
     const username = testUsers.find(name => name === result.username);
     return username ? { username, returnTo } : null;

@@ -81,7 +81,7 @@ test("test login exchanges only a browser-bound code and creates an independent 
   let user = "Alaa";
   const exchange = t.mock.method(globalThis, "fetch", async (input: string, init: RequestInit) => {
     assert.equal(input, finance + "/auth/statements-test/redeem");
-    assert.equal(init.redirect, "error");
+    assert.equal(init.redirect, "manual");
     assert.equal(new Headers(init.headers).get("Cookie"), null);
     const form = new URLSearchParams(String(init.body));
     assert.equal(form.get("code"), code);

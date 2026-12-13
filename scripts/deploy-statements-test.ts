@@ -23,8 +23,10 @@ delete env.CONVEX_SELF_HOSTED_ADMIN_KEY;
 if (execFileSync("convex", ["env", "get", "STATEMENT_ISOLATED"], { env, encoding: "utf8" }).trim() !== "1") {
   throw new Error("Statements test isolation flag is missing");
 }
+// The root tsconfig covers Convex and the application together.
+execFileSync("npm", ["run", "lint"], { stdio: "inherit" });
 execFileSync("npm", ["run", "build:statements-test"], { stdio: "inherit" });
 execFileSync("wrangler", ["deploy", "--config", config, "--dry-run"], { stdio: "inherit" });
-execFileSync("convex", ["deploy", "--codegen", "disable", "--typecheck", "enable"], { env, stdio: "inherit" });
+execFileSync("convex", ["deploy", "--codegen", "disable", "--typecheck", "disable"], { env, stdio: "inherit" });
 const secrets = process.env.STATEMENTS_TEST_SECRETS_FILE;
 execFileSync("wrangler", ["deploy", "--config", config, ...(secrets ? ["--secrets-file", secrets] : [])], { stdio: "inherit" });

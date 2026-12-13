@@ -1,3 +1,4 @@
+import { testHostname } from "../shared/statementsTest";
 import { statementPartnerPath } from "../shared/statementPartnerReview";
 import { handleStatementPartnerReview } from "./statementPartnerReview";
 import { handleStatementAutomaticGeneration } from "./statementInvoices";
@@ -25,11 +26,12 @@ import { statementCompanies } from "../shared/statements";
 import { handleStatementResearch } from "./statementResearch";
 
 export const statementsHostname = "statements.thatcanadian.dev";
+const isStatementsHost = (host: string) => host === statementsHostname || host === testHostname;
 export const statementsInbox = "statements@finance.thatcanadian.dev";
 const json = (value: unknown, status = 200) => Response.json(value, { status, headers: { "Cache-Control": "no-store" } });
 
 export function isStatementSurface(url: URL): boolean {
-  return url.hostname === statementsHostname || /^\/statements(?:\/|$)/.test(url.pathname) || /^\/api\/statements(?:\/|$)/.test(url.pathname);
+  return isStatementsHost(url.hostname) || /^\/statements(?:\/|$)/.test(url.pathname) || /^\/api\/statements(?:\/|$)/.test(url.pathname);
 }
 
 // Called before legacy finance routing: a session on the statements host cannot
@@ -50,12 +52,12 @@ export async function routeStatementSurface(request: Request, env: WorkerEnv): P
     headers.set("X-Frame-Options", "DENY");
     return new Response(response.body, { status: response.status, headers });
   }
-  if (url.hostname === statementsHostname && ["GET", "HEAD"].includes(request.method)
+  if (isStatementsHost(url.hostname) && ["GET", "HEAD"].includes(request.method)
     && /^\/assets\/[a-zA-Z0-9_.-]+-[-_a-zA-Z0-9]{8,}\.(?:js|css|woff2?)$/.test(url.pathname)) return env.ASSETS.fetch(request);
   if (/^\/statement-icons\/statement-ledger(?:-(?:32|180|192|512|maskable-512))?-v1\.(svg|png)$/.test(url.pathname) || url.pathname === "/statement.webmanifest") {
     if (!["GET", "HEAD"].includes(request.method)) return json({ message: "Method not allowed" }, 405);
     const response = await env.ASSETS.fetch(request);
-    if (url.pathname === "/statement.webmanifest" && url.hostname !== statementsHostname && response.ok && request.method === "GET") {
+    if (url.pathname === "/statement.webmanifest" && !isStatementsHost(url.hostname) && response.ok && request.method === "GET") {
       const manifest = await response.json() as Record<string, unknown>;
       return Response.json({ ...manifest, id: "/statements", start_url: "/statements", scope: "/statements" }, { headers: { "Content-Type": "application/manifest+json", "Cache-Control": "public, max-age=0, must-revalidate" } });
     }
@@ -138,7 +140,7 @@ export async function routeStatementSurface(request: Request, env: WorkerEnv): P
     "/icons/icon-maskable-512.png": "/statement-icons/statement-ledger-maskable-512-v1.png",
   };
   if (["GET", "HEAD"].includes(request.method) && appIcons[url.pathname]) return env.ASSETS.fetch(new Request(new URL(appIcons[url.pathname], url), request));
-  if (url.hostname === statementsHostname && url.pathname.startsWith("/api/") && url.pathname !== "/api/session" && !url.pathname.startsWith("/api/statements/")) return json({ message: "Not found" }, 404);
+  if (isStatementsHost(url.hostname) && url.pathname.startsWith("/api/") && url.pathname !== "/api/session" && !url.pathname.startsWith("/api/statements/")) return json({ message: "Not found" }, 404);
   const mailboxLanding = mailboxCallbackLanding(request);
   if (mailboxLanding) return mailboxLanding;
   const exactLanding = exactCallbackLanding(request);

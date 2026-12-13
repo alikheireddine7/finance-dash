@@ -1,3 +1,4 @@
+import { testHostname } from "../shared/statementsTest";
 import { statementRetryAfterMs } from "../shared/statementProcessing";
 import puppeteer from "@cloudflare/puppeteer";
 
@@ -91,7 +92,7 @@ export function parseStatementOcrResult(value: unknown): StatementText {
   return result;
 }
 
-export async function extractStatementText(env: Pick<WorkerEnv, "BROWSER">, bytes: Uint8Array, contentType: string): Promise<StatementText> {
+export async function extractStatementText(env: Pick<WorkerEnv, "BROWSER"> & { PUBLIC_APP_URL?: string }, bytes: Uint8Array, contentType: string): Promise<StatementText> {
   if (!bytes.length || bytes.length > maximumBytes) throw new Error("Documents must be between 1 byte and 15 MB");
   if (contentType === "text/plain") {
     const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
@@ -112,7 +113,7 @@ export async function extractStatementText(env: Pick<WorkerEnv, "BROWSER">, byte
   try {
     const page = await browser.newPage();
     await page.setCacheEnabled(false);
-    await page.setContent(statementOcrHtml(bytes, contentType), { waitUntil: "domcontentloaded", timeout: 15000 });
+    await page.setContent(statementOcrHtml(bytes, contentType, env.PUBLIC_APP_URL === `https://${testHostname}` ? `${env.PUBLIC_APP_URL}/statement-ocr-assets/` : assetBase), { waitUntil: "domcontentloaded", timeout: 15000 });
     // Quick Actions HTML scraping can finish before async modules complete.
     // An explicit CDP wait ties successful extraction to our completion marker.
     await page.waitForSelector("#done", { timeout: 110000 });

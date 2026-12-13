@@ -1,7 +1,7 @@
 import { cp, mkdir } from "node:fs/promises";
 import { join } from "node:path";
 
-const target = "dist/statement-ocr-assets";
+const target = process.argv.includes("--statements-test") ? "dist/statements-test/statement-ocr-assets" : "dist/statement-ocr-assets";
 await mkdir(target, { recursive: true });
 for (const file of ["pdf.min.mjs", "pdf.worker.min.mjs"]) {
   await cp(`node_modules/pdfjs-dist/build/${file}`, join(target, file));

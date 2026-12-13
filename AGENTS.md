@@ -16,13 +16,12 @@ Default to saving reusable API data in Convex and serving the dashboard from sav
 - State the storage scope honestly. Saving a report/filter combination is not the same as importing a complete dataset. Provide a deliberate reconciliation path for historical corrections when needed.
 - Keep API keys server-side, preserve access controls, and respect provider retention restrictions. Truly live, transient, or non-retainable data can use direct requests or short-lived caching when required; do not apply this principle blindly to authentication or write operations.
 
-## Production deployment
+## Statements test deployment
 
-- The live site `finance.thatcanadian.dev` MUST use the Convex production deployment `famous-oyster-878` (`https://famous-oyster-878.convex.cloud`).
-- `fabulous-elephant-597` is a development deployment. Never point the live Cloudflare Worker at it or use `convex dev` as a production release step.
-- Use `npm run deploy` for releases. It explicitly selects production, verifies the production bank ledger, and deploys Cloudflare. Use `npm run verify:production` to check production separately.
-- `.env.local` is for local development. Its deployment URL or service token must never choose the release destination or the database verified during a release.
-- Before any future database cutover, back up both environments including file storage, stop source writes for the final snapshot, preserve document/file IDs, compare the restored data, and verify the live Worker binding. Do not replace production data with development data during routine releases.
+- This fork is alikheireddine7/finance-dash. Its only release destination is https://test.thatcanadian.dev, Cloudflare Worker statements-test-ali and Convex proper-lemur-274. Use synthetic data only.
+- Run npm run check, then commit and push main to this fork. Run npm run deploy with a deployment-scoped test key and Cloudflare access. Verify the test login and Statements after releasing.
+- Never run the upstream production scripts, default Wrangler config, or unscoped Convex deployment from this fork. Never copy production credentials, records, scheduled imports or integrations here.
+- Keep deployment keys and sign-in credentials outside the checkout. If release access is unavailable, report the missing access.
 
 Treat vertical and horizontal interface space as valuable. Do not add persistent explanatory or helper copy when the interface is understandable without it. Put nonessential explanations in an accessible `i` information control with a tooltip or popover, while keeping essential labels, values, validation, errors, and actionable state visible.
 

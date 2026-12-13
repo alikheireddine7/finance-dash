@@ -1,3 +1,11 @@
+# Statements test
+
+This fork serves [the Statements test site](https://test.thatcanadian.dev) with synthetic data and separate sign-ins. Its Cloudflare Worker is `statements-test-ali` and its isolated Convex deployment is `proper-lemur-274`. The finance, banking, email and Telegram services are disconnected. Use sample documents only.
+
+Use Node 24+, `npm ci` and `npm run check`. Run `npm run build:statements-test` to build just the test site. To release from main, use `npm run deploy` with Cloudflare access and a test-only `CONVEX_DEPLOY_KEY` (or the scoped key in `~/.config/finance-dash-statements-test/convex.env`). The release reuses the Worker's stored secrets. Never include credentials in the checkout.
+
+The following documentation describes the upstream dashboard. Its production deployment instructions do not apply to this fork.
+
 # Finance Operations Dashboard
 
 Finance Operations Dashboard is a full-stack cash-flow and reconciliation workspace for a media-buying business. It replaces a spreadsheet-driven process with durable transaction imports, counterparty/category learning, team-attributed revenue, invoice drafting and collection, profit distribution, holdings, and currency-aware operating views.

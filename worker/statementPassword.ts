@@ -1,3 +1,4 @@
+import { testHostname, testUsers } from "../shared/statementsTest";
 import { randomBytes, scrypt, timingSafeEqual } from "node:crypto";
 import { normalizeFinanceUsername } from "./telegram";
 
@@ -12,6 +13,7 @@ export interface StatementPasswordCredential { salt: string; hash: string }
 
 export function passwordAccountForLogin(hostname: string, login: string): string | null {
   const username = normalizeFinanceUsername(login);
+  if (hostname === testHostname) return testUsers.some(name => name.toLowerCase() === username) ? username : null;
   if (hostname === financePasswordHostname && username === aminFinanceEmail) return "amin";
   if (hostname !== financePasswordHostname && hostname !== statementPasswordHostname) return null;
   return statementPasswordUsers.find(user => user === username) ?? null;

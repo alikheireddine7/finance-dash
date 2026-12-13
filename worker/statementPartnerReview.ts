@@ -1,3 +1,4 @@
+import { testHostname } from "../shared/statementsTest";
 import { ConvexHttpClient } from "convex/browser";
 import type { FunctionReturnType } from "convex/server";
 import { ConvexError } from "convex/values";
@@ -44,7 +45,7 @@ export async function handleStatementPartnerLinks(request: Request, convex: Conv
       }
       const token = [...crypto.getRandomValues(new Uint8Array(32))].map(byte => byte.toString(16).padStart(2, "0")).join("");
       const link = await convex.mutation(partnerApi.createLink, { ...credentials, tokenHash: await hashToken(token), label: input.label, companyIds: input.companyIds });
-      const origin = ["127.0.0.1", "localhost", "[::1]"].includes(url.hostname) ? url.origin : "https://statements.thatcanadian.dev";
+      const origin = [testHostname, "127.0.0.1", "localhost", "[::1]"].includes(url.hostname) ? url.origin : "https://statements.thatcanadian.dev";
       const shareUrl = new URL(statementPartnerPath, origin);
       shareUrl.hash = token;
       return json({ ...link, url: shareUrl.href }, 201);

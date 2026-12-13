@@ -1,3 +1,4 @@
+import { testHostname, testUsers } from "../shared/statementsTest";
 import { canAccessPreviews, type PreviewTarget } from "../shared/dashboardAccess";
 import { ownerForLogin } from "../shared/ownerReview";
 import { isPublicTopUpPath } from "./appShell";
@@ -109,8 +110,16 @@ function base64UrlDecode(value: string): Uint8Array<ArrayBuffer> | null {
   }
 }
 
-function telegramConfig(env: AuthEnv): TelegramAuthConfig | null {
+function telegramConfig(env: AuthEnv, hostname: string): TelegramAuthConfig | null {
   const sessionSecret = env.AUTH_SESSION_SECRET?.trim();
+  if (hostname === testHostname) {
+    const users = testUsers.map(username => ({
+      username, normalizedUsername: normalizeFinanceUsername(username), role: "administrator" as const, chatId: "",
+    }));
+    const passwords = parsePasswordCredentials(env.STATEMENT_PASSWORD_USERS_JSON, users.map(user => user.normalizedUsername));
+    if (!passwords || !sessionSecret || !env.TELEGRAM_OTP_STATE) return null;
+    return { sessionSecret, passwords, users, passwordlessUsernames: new Set() };
+  }
   const botToken = env.TELEGRAM_BOT_TOKEN?.trim();
   const administratorUsers = parseTelegramAuthUsers(env.TELEGRAM_AUTH_USERS_JSON);
   const topUpUsers = parseOptionalTelegramUsers(env.TELEGRAM_TOPUP_USERS_JSON);
@@ -653,6 +662,9 @@ async function requestTelegramLogin(
     return loginHtmlResponse({ mode: "statement-password", returnTo, username: usernameInput.trim() }, {}, [expiredCookie(LOGIN_COOKIE_NAME)]);
   }
 
+  if (url.hostname === testHostname) {
+    return loginHtmlResponse({ mode: "telegram-username", returnTo, error: "Unknown test account." }, { status: 400 });
+  }
   const user = telegramUser(config, usernameInput);
   if (!user) {
     const generatedChallengeId = crypto.randomUUID();
@@ -818,7 +830,7 @@ async function enforceTelegramAuth(
   url: URL,
   dependencies: AuthDependencies
 ): Promise<Response | null> {
-  const config = telegramConfig(env);
+  const config = telegramConfig(env, url.hostname);
   if (!config) return authUnavailable(url.pathname);
   if (url.pathname === "/logout") {
     if (dependencies.onSessionActivity) {
@@ -915,7 +927,7 @@ export async function enforceSiteAuthentication(
     return null;
   }
   const response = await enforceTelegramAuth(request, env, url, dependencies);
-  if (url.hostname !== "statements.thatcanadian.dev" || !response?.headers.get("Content-Type")?.includes("text/html")) return response;
+  if ((url.hostname !== "statements.thatcanadian.dev" && url.hostname !== testHostname) || !response?.headers.get("Content-Type")?.includes("text/html")) return response;
   // This HTML is the bounded, locally generated sign-in page. Preserve its CSP,
   // nonce and cookies while giving the Statements host its own app identity.
   const html = (await response.text())
@@ -926,7 +938,7 @@ export async function enforceSiteAuthentication(
     .replace('<meta name="apple-mobile-web-app-title" content="Finance">', '<meta name="apple-mobile-web-app-title" content="Statements">')
     .replace("12-hour session · Dashboard activity is logged", "Secure session · 12 hours")
     .replace('<span>Finance</span>', '<span>Statements</span>')
-    .replace('Sign in to Finance</h1>', 'Sign in to Statements</h1>')
+    .replace('Sign in to Finance</h1>', url.hostname === testHostname ? 'Sign in to Statements test</h1>' : 'Sign in to Statements</h1>')
     .replace('<title>Sign in · Finance Dashboard</title>', '<title>Sign in · Statements Dashboard</title>');
   return new Response(html, { status: response.status, statusText: response.statusText, headers: response.headers });
 }
@@ -937,7 +949,7 @@ export async function getDashboardSession(
   preview?: PreviewTarget
 ): Promise<DashboardSession | null> {
   const url = new URL(request.url);
-  const config = telegramConfig(env);
+  const config = telegramConfig(env, url.hostname);
   if (!config) return null;
   const normalizedUsername = await telegramSessionUsername(request, config, url.hostname);
   if (!normalizedUsername) return null;

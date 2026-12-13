@@ -50,3 +50,21 @@ test("only the partner review shell and static bundles open publicly on the stat
   const privateApi = await routeStatementSurface(new Request(`${host}/api/statements/bootstrap`, { headers: { Authorization: `Bearer ${"a".repeat(64)}` } }), env);
   assert.equal(privateApi?.status, 401);
 });
+
+test("Statements test uses only its password accounts without Telegram or finance access", async () => {
+  const host = "test.thatcanadian.dev";
+  const isolated = {
+    ...env, TELEGRAM_BOT_TOKEN: undefined, TELEGRAM_AUTH_USERS_JSON: undefined,
+    STATEMENT_PASSWORD_USERS_JSON: JSON.stringify({ ali: password, "ali m": password }),
+  } as unknown as WorkerEnv;
+  for (const name of ["ali", "ali m"]) {
+    const response = await routeStatementSurface(await request(host, "/", name), isolated);
+    assert.equal(await response?.text(), "/statements");
+    assert.equal((await routeStatementSurface(await request(host, "/api/snapshot", name), isolated))?.status, 404);
+  }
+  const foreign = await request("statements.thatcanadian.dev", "/", "ali m");
+  assert.equal((await routeStatementSurface(new Request(`https://${host}/`, { headers: foreign.headers }), isolated))?.status, 303);
+  assert.equal((await routeStatementSurface(await request(host, "/", "alaa"), isolated))?.status, 303);
+  assert.equal((await routeStatementSurface(new Request(`https://${host}/api/statements/bootstrap`), isolated))?.status, 401);
+  assert.equal((await routeStatementSurface(new Request(`https://${host}/`), env))?.status, 503);
+});

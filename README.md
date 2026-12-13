@@ -1,6 +1,6 @@
 # Statements test
 
-This fork serves [the Statements test site](https://test.thatcanadian.dev) with synthetic data and separate sign-ins. Its Cloudflare Worker is `statements-test-ali` and its isolated Convex deployment is `proper-lemur-274`. The finance, banking, email and Telegram services are disconnected. Use sample documents only.
+This fork serves [the Statements test site](https://test.thatcanadian.dev) with synthetic data. Ali and Ali M choose **Continue with Finance** and use their existing Finance login. Finance issues a one-time code valid for 60 seconds. Test sessions last up to 12 hours and signing out of test leaves the Finance session intact. Its Cloudflare Worker is `statements-test-ali` and its isolated Convex deployment is `proper-lemur-274`. The test site has no live financial data, banking connections, email or Telegram credentials. Use sample documents only.
 
 Use Node 24+, `npm ci` and `npm run check`. Run `npm run build:statements-test` to build just the test site. To release from main, use `npm run deploy` with Cloudflare access and a test-only `CONVEX_DEPLOY_KEY` (or the scoped key in `~/.config/finance-dash-statements-test/convex.env`). The release reuses the Worker's stored secrets. Never include credentials in the checkout.
 

@@ -51,20 +51,59 @@ test("only the partner review shell and static bundles open publicly on the stat
   assert.equal(privateApi?.status, 401);
 });
 
-test("Statements test uses only its password accounts without Telegram or finance access", async () => {
+test("Statements test delegates to Finance and never accepts the former password flow", async () => {
   const host = "test.thatcanadian.dev";
-  const isolated = {
-    ...env, TELEGRAM_BOT_TOKEN: undefined, TELEGRAM_AUTH_USERS_JSON: undefined,
-    STATEMENT_PASSWORD_USERS_JSON: JSON.stringify({ ali: password, "ali m": password }),
-  } as unknown as WorkerEnv;
-  for (const name of ["ali", "ali m"]) {
-    const response = await routeStatementSurface(await request(host, "/", name), isolated);
-    assert.equal(await response?.text(), "/statements");
-    assert.equal((await routeStatementSurface(await request(host, "/api/snapshot", name), isolated))?.status, 404);
+  const route = (path: string, init?: RequestInit) => routeStatementSurface(new Request(`https://${host}${path}`, init), env);
+  const page = await (await route("/login"))!.text();
+  assert.match(page, /Continue with Finance/);
+  assert.doesNotMatch(page, /name="password"|name="username"/);
+  assert.equal((await route("/login", { method: "POST", body: "step=password" }))?.status, 405);
+  for (const subject of ["ali", "statement-password:ali m:" + password.salt, "finance-test:Alaa"]) {
+    assert.equal((await routeStatementSurface(await request(host, "/", subject), env))?.status, 303);
   }
-  const foreign = await request("statements.thatcanadian.dev", "/", "ali m");
-  assert.equal((await routeStatementSurface(new Request(`https://${host}/`, { headers: foreign.headers }), isolated))?.status, 303);
-  assert.equal((await routeStatementSurface(await request(host, "/", "alaa"), isolated))?.status, 303);
-  assert.equal((await routeStatementSurface(new Request(`https://${host}/api/statements/bootstrap`), isolated))?.status, 401);
-  assert.equal((await routeStatementSurface(new Request(`https://${host}/`), env))?.status, 503);
+  assert.equal((await route("/api/statements/bootstrap"))?.status, 401);
+  assert.equal((await route("/api/snapshot"))?.status, 404);
+  assert.equal((await route("/auth/finance"))?.status, 400);
+  assert.equal((await route("/auth/finance/start?returnTo=%2F%2Fexample.org"))?.headers.get("Set-Cookie")?.includes(".%2F;"), true);
+});
+
+test("test login exchanges only a browser-bound code and creates an independent session", async t => {
+  const testOrigin = "https://test.thatcanadian.dev";
+  const finance = "https://finance.thatcanadian.dev";
+  const isolated = { AUTH_SESSION_SECRET: secret } as WorkerEnv;
+  const route = (path: string, init?: RequestInit) => routeStatementSurface(new Request(testOrigin + path, init), isolated);
+  const start = await route("/auth/finance/start?returnTo=" + encodeURIComponent("/?company=artec&view=transactions"));
+  const location = new URL(start!.headers.get("Location")!);
+  assert.equal(location.origin + location.pathname, finance + "/auth/statements-test");
+  assert.deepEqual([...location.searchParams.keys()], ["challenge"]);
+  const cookie = start!.headers.get("Set-Cookie")!.split(";")[0];
+  const code = "a".repeat(64);
+  let user = "Alaa";
+  const exchange = t.mock.method(globalThis, "fetch", async (input: string, init: RequestInit) => {
+    assert.equal(input, finance + "/auth/statements-test/redeem");
+    assert.equal(init.redirect, "error");
+    assert.equal(new Headers(init.headers).get("Cookie"), null);
+    const form = new URLSearchParams(String(init.body));
+    assert.equal(form.get("code"), code);
+    const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(form.get("verifier")!));
+    assert.equal(Buffer.from(hash).toString("base64url"), location.searchParams.get("challenge"));
+    return Response.json({ username: user });
+  });
+  const callback = (Origin: string, Cookie: string) => route("/auth/finance", {
+    method: "POST", headers: { Origin, Cookie }, body: new URLSearchParams({ code })
+  });
+  assert.equal((await callback("https://example.org", cookie))?.status, 400);
+  assert.equal((await callback(finance, ""))?.status, 400);
+  assert.equal(exchange.mock.callCount(), 0);
+  assert.equal((await callback(finance, cookie))?.status, 400);
+  for (user of ["Ali", "Ali M"]) {
+    const result = await callback(finance, cookie);
+    assert.equal(result?.status, 303);
+    assert.equal(result.headers.get("Location"), "/?company=artec&view=transactions");
+    const headers = { Cookie: result.headers.get("Set-Cookie")!.split(";")[0] };
+    assert.deepEqual(await (await route("/api/session", { headers }))?.json(), { username: user, role: "administrator" });
+    assert.equal((await route("/api/snapshot", { headers }))?.status, 404);
+    assert.equal((await routeStatementSurface(new Request("https://statements.thatcanadian.dev/", { headers }), env))?.status, 303);
+    assert.match((await route("/logout", { headers }))!.headers.get("Set-Cookie")!, /Max-Age=0/);
+  }
 });
